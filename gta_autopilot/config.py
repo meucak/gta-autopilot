@@ -15,44 +15,66 @@ class AutopilotConfig:
     paths_dir: str = "/home/toshi/Games/GTA San Andreas/data/Paths"
     loop_hz: int = 60
 
-    cruise_speed_kmh: float = 105.0
+    cruise_speed_kmh: float = 128.0
+    highway_cruise_speed_kmh: float = 185.0
     min_corner_speed_kmh: float = 30.0
-    max_lat_accel_mps2: float = 6.5
+    max_lat_accel_mps2: float = 6.4
 
-    lookahead_min_m: float = 6.0
-    lookahead_max_m: float = 32.0
-    lookahead_speed_gain: float = 0.48
+    lookahead_min_m: float = 5.5
+    lookahead_max_m: float = 28.0
+    lookahead_speed_gain: float = 0.42
 
-    k_heading: float = 2.05
-    k_cte: float = 1.00
-    k_yaw_damp: float = 0.10
-    speed_steer_damp: float = 0.028
+    k_heading: float = 1.95
+    k_cte: float = 0.95
+    k_yaw_damp: float = 0.12
+    speed_steer_damp: float = 0.024
 
-    pwm_steer_period_ms: float = 110.0
-    pwm_steer_min_pulse_ms: float = 28.0
-    pwm_steer_deadzone: float = 0.07
-    pwm_steer_full_hold: float = 0.85
+    pwm_steer_period_ms: float = 185.0
+    pwm_steer_min_pulse_ms: float = 55.0
+    pwm_steer_deadzone: float = 0.11
+    pwm_steer_full_hold: float = 0.58
 
     pwm_throttle_period_ms: float = 180.0
     pwm_throttle_min_pulse_ms: float = 35.0
-    speed_hysteresis_low_kmh: float = 3.0
-    speed_hysteresis_high_kmh: float = 8.0
+    speed_hysteresis_low_kmh: float = 8.0
+    speed_hysteresis_high_kmh: float = 22.0
+    throttle_switch_cooldown_s: float = 0.40
 
     off_route_reroute_m: float = 35.0
     waypoint_arrival_m: float = 18.0
 
     stuck_speed_kmh: float = 2.0
-    stuck_timeout_s: float = 2.5
-    stuck_reverse_s: float = 1.0
+    stuck_timeout_s: float = 2.0
+    stuck_reverse_s: float = 0.85
 
     lane_mode: str = "right"
-    right_lane_offset_m: float = 2.6
-    oneway_multilane_offset_m: float = 1.8
+    right_lane_offset_m: float = 2.4
+    oneway_multilane_offset_m: float = 1.6
+    avoid_freeways: bool = True
+    freeway_penalty: float = 90.0
 
     traffic_avoidance: bool = True
-    follow_min_gap_m: float = 9.0
-    follow_time_headway_s: float = 1.1
-    follow_emergency_gap_m: float = 7.5
+    dodge_enabled: bool = True
+    dodge_trigger_dist_m: float = 26.0
+    dodge_trigger_ttc_s: float = 1.45
+    dodge_lateral_offset_m: float = 3.3
+    twoway_overtake_enabled: bool = True
+    twoway_overtake_max_lead_kmh: float = 42.0
+    twoway_overtake_offset_m: float = 3.5
+    follow_min_gap_m: float = 8.5
+    follow_time_headway_s: float = 1.15
+    follow_emergency_gap_m: float = 6.0
+
+    handbrake_drift_enabled: bool = True
+    handbrake_min_speed_kmh: float = 52.0
+    handbrake_alpha_rad: float = 0.36
+    handbrake_max_yaw_rate: float = 1.45
+    handbrake_pulse_s: float = 0.42
+    handbrake_cooldown_s: float = 0.85
+
+    bike_cruise_speed_kmh: float = 145.0
+    bike_min_corner_speed_kmh: float = 34.0
+    bike_right_lane_offset_m: float = 2.2
 
     paused_poll_hz: int = 10
     require_game_focus: bool = True
@@ -64,6 +86,8 @@ class AutopilotConfig:
             raise ValueError(f"loop_hz must be in [10, 240], got {self.loop_hz}")
         if self.min_corner_speed_kmh <= 0 or self.cruise_speed_kmh < self.min_corner_speed_kmh:
             raise ValueError("cruise_speed_kmh must be >= min_corner_speed_kmh > 0")
+        if self.highway_cruise_speed_kmh < self.cruise_speed_kmh:
+            raise ValueError("highway_cruise_speed_kmh must be >= cruise_speed_kmh")
         if self.max_lat_accel_mps2 <= 0:
             raise ValueError("max_lat_accel_mps2 must be > 0")
         if self.lookahead_min_m <= 0 or self.lookahead_max_m < self.lookahead_min_m:
@@ -78,12 +102,14 @@ class AutopilotConfig:
             raise ValueError("Distance thresholds must be > 0")
         if self.lane_mode not in ("right", "center"):
             raise ValueError(f"lane_mode must be 'right' or 'center', got {self.lane_mode!r}")
-        if self.right_lane_offset_m < 0 or self.oneway_multilane_offset_m < 0:
-            raise ValueError("Lane offsets must be >= 0")
+        if self.right_lane_offset_m < 0 or self.oneway_multilane_offset_m < 0 or self.freeway_penalty < 0:
+            raise ValueError("Lane offsets and freeway_penalty must be >= 0")
         if self.follow_emergency_gap_m <= 0 or self.follow_min_gap_m < self.follow_emergency_gap_m:
             raise ValueError("follow_min_gap_m must be >= follow_emergency_gap_m > 0")
         if self.follow_time_headway_s < 0 or self.paused_poll_hz < 1:
             raise ValueError("follow_time_headway_s must be >= 0 and paused_poll_hz >= 1")
+        if self.dodge_trigger_ttc_s < 0:
+            raise ValueError("dodge_trigger_ttc_s must be >= 0")
 
     def to_dict(self) -> dict[str, Any]:
         """Return configuration as a plain dictionary."""

@@ -1,3 +1,3 @@
 """GTA San Andreas Centerline Autopilot package."""
 
-__version__ = "0.2.0"
+__version__ = "0.6.4"

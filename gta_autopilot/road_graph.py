@@ -35,6 +35,11 @@ class RoadNode:
     flood_fill: int
     flags: int
 
+    @property
+    def is_highway(self) -> bool:
+        """True when node has GTA SA highway/freeway flag nibble (0x2000)."""
+        return ((self.flags >> 12) & 0xF) == 2
+
 
 @dataclass(frozen=True, slots=True)
 class EdgeMeta:
@@ -195,9 +200,9 @@ class RoadGraph:
                         if udir is not None:
                             dot = udir[0] * nv.dir_x + udir[1] * nv.dir_y
                             if dot >= 0.0:
-                                meta = EdgeMeta(fwd_lanes=nv.right_lanes, opp_lanes=nv.left_lanes)
-                            else:
                                 meta = EdgeMeta(fwd_lanes=nv.left_lanes, opp_lanes=nv.right_lanes)
+                            else:
+                                meta = EdgeMeta(fwd_lanes=nv.right_lanes, opp_lanes=nv.left_lanes)
                 edge_meta[(key, nb)] = meta
             adj[key] = valid_nbrs
 
@@ -206,6 +211,22 @@ class RoadGraph:
     def get_edge_meta(self, u: NodeKey, v: NodeKey) -> EdgeMeta:
         return self.edge_meta.get((u, v), EdgeMeta(1, 1))
 
+    def _heading_cost_penalty(self, key: NodeKey, hx: float, hy: float) -> float:
+        u = self.nodes[key]
+        best_align: Optional[float] = None
+        for nb in self.adj.get(key, ()):
+            if self.get_edge_meta(key, nb).is_wrong_way:
+                continue
+            udir = _unit_dir_2d(u, self.nodes[nb])
+            if udir is None:
+                continue
+            align = udir[0] * hx + udir[1] * hy
+            if best_align is None or align > best_align:
+                best_align = align
+        if best_align is not None and best_align < -0.25:
+            return 400.0
+        return 0.0
+
     def nearest_node(
         self,
         x: float,
@@ -213,13 +234,16 @@ class RoadGraph:
         z: Optional[float] = None,
         z_weight: float = 3.0,
         max_ring: int = 20,
+        heading_rad: Optional[float] = None,
     ) -> NodeKey:
-        """Find nearest road node, penalizing Z difference to disambiguate bridges/tunnels."""
+        """Find nearest road node, penalizing Z difference and opposing one-way carriageways."""
         if not self.nodes:
             raise ValueError("RoadGraph is empty")
 
         cx = int(math.floor(x / self.cell_size))
         cy = int(math.floor(y / self.cell_size))
+        hx = math.cos(heading_rad) if heading_rad is not None else 0.0
+        hy = math.sin(heading_rad) if heading_rad is not None else 0.0
 
         best_key: Optional[NodeKey] = None
         best_cost = float("inf")
@@ -240,6 +264,8 @@ class RoadGraph:
                 dy = n.y - y
                 dz = ((n.z - z) * z_weight) if z is not None else 0.0
                 cost = dx * dx + dy * dy + dz * dz
+                if heading_rad is not None:
+                    cost += self._heading_cost_penalty(key, hx, hy)
                 if cost < best_cost:
                     best_cost = cost
                     best_key = key
@@ -254,7 +280,8 @@ class RoadGraph:
             self.nodes.keys(),
             key=lambda k: (self.nodes[k].x - x) ** 2
             + (self.nodes[k].y - y) ** 2
-            + ((((self.nodes[k].z - z) * z_weight) ** 2) if z is not None else 0.0),
+            + ((((self.nodes[k].z - z) * z_weight) ** 2) if z is not None else 0.0)
+            + (self._heading_cost_penalty(k, hx, hy) if heading_rad is not None else 0.0),
         )
 
     def astar_route(
@@ -263,6 +290,9 @@ class RoadGraph:
         goal: NodeKey,
         turn_penalty: float = 4.0,
         wrong_way_penalty: float = 600.0,
+        avoid_freeways: bool = True,
+        freeway_penalty: float = 90.0,
+        freeway_cost_multiplier: float = 4.0,
     ) -> List[NodeKey]:
         """Compute shortest legal drivable path between start and goal using A*."""
         if start not in self.nodes or goal not in self.nodes:
@@ -312,6 +342,8 @@ class RoadGraph:
                 penalty = 0.0
                 if self.get_edge_meta(cur, nb).is_wrong_way:
                     penalty += wrong_way_penalty
+                if avoid_freeways and (cur_node.is_highway or nb_node.is_highway):
+                    penalty += step * (freeway_cost_multiplier - 1.0) + freeway_penalty
                 if prev_dir is not None and turn_penalty > 0.0:
                     ndir = _unit_dir_2d(cur_node, nb_node)
                     if ndir is not None:
@@ -332,6 +364,7 @@ class RoadGraph:
         start: NodeKey,
         heading_rad: float,
         target_length_m: float = 180.0,
+        avoid_freeways: bool = True,
     ) -> List[NodeKey]:
         """Extend a smooth legal forward path from start aligned with heading_rad."""
         if start not in self.nodes:
@@ -347,7 +380,11 @@ class RoadGraph:
             cur_node = self.nodes[cur]
             candidates = [nb for nb in self.adj.get(cur, ()) if nb not in visited]
             legal = [nb for nb in candidates if not self.get_edge_meta(cur, nb).is_wrong_way]
-            pool = legal if legal else candidates
+            if avoid_freeways:
+                legal_surface = [nb for nb in legal if not self.nodes[nb].is_highway]
+                pool = legal_surface if legal_surface else (legal if legal else candidates)
+            else:
+                pool = legal if legal else candidates
 
             best_nb: Optional[NodeKey] = None
             best_dot = -2.0
@@ -378,23 +415,35 @@ class RoadGraph:
         """Convert a sequence of node keys into 3D world coordinates."""
         return [(self.nodes[k].x, self.nodes[k].y, self.nodes[k].z) for k in keys]
 
-    def shifted_polyline_from_nodes(
+    def shifted_route_with_meta(
         self,
         keys: Iterable[NodeKey],
         lane_mode: str = "right",
-        right_lane_offset_m: float = 2.6,
-        oneway_multilane_offset_m: float = 1.8,
-    ) -> List[Point3D]:
-        """Return 3D polyline shifted into the right-hand driving lane when lane_mode=='right'."""
+        right_lane_offset_m: float = 2.4,
+        oneway_multilane_offset_m: float = 1.6,
+        smooth_corners: bool = True,
+    ) -> Tuple[List[Point3D], List[int], List[bool]]:
+        """Return (3D polyline, per-segment fwd_lanes, per-segment is_highway) in legal right lane."""
         key_list = list(keys)
         pts = self.polyline_from_nodes(key_list)
-        if lane_mode != "right" or len(pts) < 2:
-            return pts
+        if len(pts) < 2:
+            return pts, [], []
 
+        seg_lanes: List[int] = []
+        seg_hwys: List[bool] = []
         seg_offsets: List[Tuple[float, float]] = []
         seg_mags: List[float] = []
         for i in range(len(key_list) - 1):
             u, v = key_list[i], key_list[i + 1]
+            meta = self.get_edge_meta(u, v)
+            seg_lanes.append(max(1, meta.fwd_lanes))
+            seg_hwys.append(self.nodes[u].is_highway or self.nodes[v].is_highway)
+
+            if lane_mode != "right":
+                seg_offsets.append((0.0, 0.0))
+                seg_mags.append(0.0)
+                continue
+
             p0, p1 = pts[i], pts[i + 1]
             dx, dy = p1[0] - p0[0], p1[1] - p0[1]
             length = math.hypot(dx, dy)
@@ -405,7 +454,6 @@ class RoadGraph:
             tx, ty = dx / length, dy / length
             # Right-hand normal of tangent (tx, ty) is (ty, -tx)
             rx, ry = ty, -tx
-            meta = self.get_edge_meta(u, v)
             if meta.opp_lanes > 0 and meta.fwd_lanes >= 1:
                 off = right_lane_offset_m
             elif meta.opp_lanes == 0 and meta.fwd_lanes >= 2:
@@ -415,24 +463,146 @@ class RoadGraph:
             seg_offsets.append((rx * off, ry * off))
             seg_mags.append(off)
 
-        out: List[Point3D] = []
-        n = len(pts)
-        for i in range(n):
-            x, y, z = pts[i]
-            if i == 0:
-                ox, oy = seg_offsets[0]
-            elif i == n - 1:
-                ox, oy = seg_offsets[-1]
-            else:
-                ax, ay = seg_offsets[i - 1]
-                bx, by = seg_offsets[i]
-                ox = 0.5 * (ax + bx)
-                oy = 0.5 * (ay + by)
-                mag = math.hypot(ox, oy)
-                max_off = max(seg_mags[i - 1], seg_mags[i]) * 1.35
-                if mag > max_off > 0.0:
-                    scale = max_off / mag
-                    ox *= scale
-                    oy *= scale
-            out.append((x + ox, y + oy, z))
-        return out
+        if lane_mode == "right":
+            out: List[Point3D] = []
+            n = len(pts)
+            for i in range(n):
+                x, y, z = pts[i]
+                if i == 0:
+                    ox, oy = seg_offsets[0]
+                elif i == n - 1:
+                    ox, oy = seg_offsets[-1]
+                else:
+                    ax, ay = seg_offsets[i - 1]
+                    bx, by = seg_offsets[i]
+                    ox = 0.5 * (ax + bx)
+                    oy = 0.5 * (ay + by)
+                    mag = math.hypot(ox, oy)
+                    max_off = max(seg_mags[i - 1], seg_mags[i]) * 1.35
+                    if mag > max_off > 0.0:
+                        scale = max_off / mag
+                        ox *= scale
+                        oy *= scale
+                out.append((x + ox, y + oy, z))
+        else:
+            out = pts
+
+        if smooth_corners and len(out) >= 3:
+            return smooth_corners_bezier_meta(out, seg_lanes=seg_lanes, seg_highways=seg_hwys)
+        return out, seg_lanes, seg_hwys
+
+    def shifted_route_from_nodes(
+        self,
+        keys: Iterable[NodeKey],
+        lane_mode: str = "right",
+        right_lane_offset_m: float = 2.4,
+        oneway_multilane_offset_m: float = 1.6,
+        smooth_corners: bool = True,
+    ) -> Tuple[List[Point3D], List[int]]:
+        """Return (3D polyline, per-segment fwd_lanes) shifted into legal right lane."""
+        pts, lanes, _hwys = self.shifted_route_with_meta(
+            keys,
+            lane_mode=lane_mode,
+            right_lane_offset_m=right_lane_offset_m,
+            oneway_multilane_offset_m=oneway_multilane_offset_m,
+            smooth_corners=smooth_corners,
+        )
+        return pts, lanes
+
+    def shifted_polyline_from_nodes(
+        self,
+        keys: Iterable[NodeKey],
+        lane_mode: str = "right",
+        right_lane_offset_m: float = 2.4,
+        oneway_multilane_offset_m: float = 1.6,
+        smooth_corners: bool = False,
+    ) -> List[Point3D]:
+        """Return 3D polyline shifted into the right-hand driving lane when lane_mode=='right'."""
+        pts, _lanes, _hwys = self.shifted_route_with_meta(
+            keys,
+            lane_mode=lane_mode,
+            right_lane_offset_m=right_lane_offset_m,
+            oneway_multilane_offset_m=oneway_multilane_offset_m,
+            smooth_corners=smooth_corners,
+        )
+        return pts
+
+
+def smooth_corners_bezier_meta(
+    points: List[Point3D],
+    seg_lanes: Optional[List[int]] = None,
+    seg_highways: Optional[List[bool]] = None,
+    max_fillet_m: float = 7.5,
+    samples: int = 4,
+) -> Tuple[List[Point3D], List[int], List[bool]]:
+    """Replace sharp polyline corners (>12 deg) with smooth quadratic Bezier fillets."""
+    n = len(points)
+    if n < 3:
+        lanes = list(seg_lanes) if seg_lanes is not None else [1] * max(0, n - 1)
+        hwys = list(seg_highways) if seg_highways is not None else [False] * max(0, n - 1)
+        return list(points), lanes, hwys
+
+    in_lanes = list(seg_lanes) if seg_lanes is not None else [1] * (n - 1)
+    in_hwys = list(seg_highways) if seg_highways is not None else [False] * (n - 1)
+    out_pts: List[Point3D] = [points[0]]
+    out_lanes: List[int] = []
+    out_hwys: List[bool] = []
+
+    def _append_pt(pt: Point3D, lane_cnt: int, hwy: bool) -> None:
+        prev = out_pts[-1]
+        if math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 0.2:
+            out_pts.append(pt)
+            out_lanes.append(lane_cnt)
+            out_hwys.append(hwy)
+
+    for i in range(1, n - 1):
+        p_prev = points[i - 1]
+        p_cur = points[i]
+        p_next = points[i + 1]
+        l1 = math.hypot(p_cur[0] - p_prev[0], p_cur[1] - p_prev[1])
+        l2 = math.hypot(p_next[0] - p_cur[0], p_next[1] - p_cur[1])
+        lane1, lane2 = in_lanes[i - 1], in_lanes[i]
+        hwy1, hwy2 = in_hwys[i - 1], in_hwys[i]
+
+        if l1 >= 4.0 and l2 >= 4.0:
+            u1x, u1y, u1z = (p_cur[0] - p_prev[0]) / l1, (p_cur[1] - p_prev[1]) / l1, (p_cur[2] - p_prev[2]) / l1
+            u2x, u2y, u2z = (p_next[0] - p_cur[0]) / l2, (p_next[1] - p_cur[1]) / l2, (p_next[2] - p_cur[2]) / l2
+            dot = max(-1.0, min(1.0, u1x * u2x + u1y * u2y))
+            if dot < 0.978:  # > ~12 degrees
+                d1 = min(l1 * 0.35, max_fillet_m)
+                d2 = min(l2 * 0.35, max_fillet_m)
+                ax, ay, az = p_cur[0] - d1 * u1x, p_cur[1] - d1 * u1y, p_cur[2] - d1 * u1z
+                bx, by, bz = p_cur[0] + d2 * u2x, p_cur[1] + d2 * u2y, p_cur[2] + d2 * u2z
+                for k in range(samples + 1):
+                    t = k / samples
+                    mt = 1.0 - t
+                    qx = mt * mt * ax + 2.0 * mt * t * p_cur[0] + t * t * bx
+                    qy = mt * mt * ay + 2.0 * mt * t * p_cur[1] + t * t * by
+                    qz = mt * mt * az + 2.0 * mt * t * p_cur[2] + t * t * bz
+                    _append_pt((qx, qy, qz), lane1 if t <= 0.5 else lane2, hwy1 if t <= 0.5 else hwy2)
+                continue
+
+        _append_pt(p_cur, lane1, hwy1)
+
+    _append_pt(points[-1], in_lanes[-1], in_hwys[-1])
+    if len(out_pts) == 1:
+        out_pts.append(points[-1])
+        out_lanes.append(in_lanes[-1])
+        out_hwys.append(in_hwys[-1])
+    return out_pts, out_lanes, out_hwys
+
+
+def smooth_corners_bezier(
+    points: List[Point3D],
+    seg_lanes: Optional[List[int]] = None,
+    max_fillet_m: float = 7.5,
+    samples: int = 4,
+) -> Tuple[List[Point3D], List[int]]:
+    """Replace sharp polyline corners (>12 deg) with smooth quadratic Bezier fillets."""
+    pts, lanes, _hwys = smooth_corners_bezier_meta(
+        points,
+        seg_lanes=seg_lanes,
+        max_fillet_m=max_fillet_m,
+        samples=samples,
+    )
+    return pts, lanes

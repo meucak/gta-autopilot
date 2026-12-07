@@ -65,6 +65,14 @@ def test_parse_vehicle_state_from_buffers() -> None:
     assert st.steer_angle == pytest.approx(0.15)
     assert st.gas_pedal == pytest.approx(1.0)
     assert st.brake_pedal == pytest.approx(0.0)
+    assert st.is_bike is False
+
+    veh_bike = bytearray(0x598)
+    veh_bike[: len(veh)] = veh
+    struct.pack_into("<I", veh_bike, 0x594, 9)
+    st_bike = parse_vehicle_state(bytes(veh_bike), bytes(mat))
+    assert st_bike.vehicle_subclass == 9
+    assert st_bike.is_bike is True
 
 
 def test_parse_radar_trace_waypoint() -> None:

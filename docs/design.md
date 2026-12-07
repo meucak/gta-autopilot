@@ -32,8 +32,8 @@
   $$u_{\text{steer}} = \operatorname{clamp}\!\left(\frac{u_{\text{raw}}}{1 + k_v v},\ -1,\ +1\right)$$
   Sign convention: `alpha > 0` (target left of heading) and `cte < 0` (car right of centerline) produce `u_steer > 0` (`A` / left). Elevation projection uses a 4 m deadband (`max(0, |dz| - 4)`) so steep hills do not stall segment tracking while bridges remain separated.
 - **PWM Modulator:** Maps `|u|` in `[deadzone, full_hold]` linearly to duty cycle `[min_pulse_ms / period_ms, 1.0]`. Never presses opposing keys simultaneously (`A` & `D`, `W` & `S`).
-- **Safety Invariants:** Starts disengaged (`F4` toggles); disengages and releases all keys immediately on exit, focus loss (when `require_game_focus=true`), or leaving vehicle; stuck detector triggers brief reverse recovery.
+- **Safety Invariants:** Starts disengaged (`F5` toggles); disengages and releases all keys immediately on exit, focus loss (when `require_game_focus=true`), or leaving vehicle; stuck detector triggers brief reverse recovery.
 
 ## 4. Telemetry & Offline Tuning
-- Press `F5` (or `--simulate`) to log CSV telemetry (`timestamp, x, y, z, heading, speed_kmh, target_kmh, yaw_rate, cte_m, alpha_rad, curvature, u_steer, u_throttle, key_a, key_d, key_w, key_s, game_steer_angle`).
+- Press `F6` (or `--simulate`) to log CSV telemetry (`timestamp, x, y, z, heading, speed_kmh, target_kmh, yaw_rate, cte_m, alpha_rad, curvature, u_steer, u_throttle, key_a, key_d, key_w, key_s, game_steer_angle`).
 - `tuner.py` scores runs on RMS cross-track error, max CTE, oscillation flip rate, and speed tracking, and can optimize gains inside the closed-loop bicycle simulator.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+from dataclasses import replace
 from datetime import datetime
 import math
 from pathlib import Path
@@ -46,27 +47,39 @@ def _build_route_tracker(
     goal_xy: Optional[Tuple[float, float]],
     cfg: AutopilotConfig,
 ) -> Tuple[Optional[RouteTracker], str]:
-    start_key: NodeKey = graph.nearest_node(state.x, state.y, z=state.z)
+    start_key: NodeKey = graph.nearest_node(state.x, state.y, z=state.z, heading_rad=state.heading)
     if goal_xy is not None:
         goal_key = graph.nearest_node(goal_xy[0], goal_xy[1], z=None)
-        keys = graph.astar_route(start_key, goal_key)
+        keys = graph.astar_route(
+            start_key,
+            goal_key,
+            avoid_freeways=cfg.avoid_freeways,
+            freeway_penalty=cfg.freeway_penalty,
+        )
         if len(keys) >= 2:
-            poly = graph.shifted_polyline_from_nodes(
+            poly, seg_lanes, seg_hwys = graph.shifted_route_with_meta(
                 keys,
                 lane_mode=cfg.lane_mode,
                 right_lane_offset_m=cfg.right_lane_offset_m,
                 oneway_multilane_offset_m=cfg.oneway_multilane_offset_m,
+                smooth_corners=True,
             )
-            return RouteTracker(poly), "TARGET"
-    keys = graph.free_cruise_path(start_key, state.heading, target_length_m=220.0)
+            return RouteTracker(poly, seg_fwd_lanes=seg_lanes, seg_is_highway=seg_hwys), "TARGET"
+    keys = graph.free_cruise_path(
+        start_key,
+        state.heading,
+        target_length_m=220.0,
+        avoid_freeways=cfg.avoid_freeways,
+    )
     if len(keys) >= 2:
-        poly = graph.shifted_polyline_from_nodes(
+        poly, seg_lanes, seg_hwys = graph.shifted_route_with_meta(
             keys,
             lane_mode=cfg.lane_mode,
             right_lane_offset_m=cfg.right_lane_offset_m,
             oneway_multilane_offset_m=cfg.oneway_multilane_offset_m,
+            smooth_corners=True,
         )
-        return RouteTracker(poly), "CRUISE"
+        return RouteTracker(poly, seg_fwd_lanes=seg_lanes, seg_is_highway=seg_hwys), "CRUISE"
     return None, "NONE"
 
 
@@ -119,16 +132,22 @@ def run_simulate(cfg: AutopilotConfig, target: Optional[Tuple[float, float]]) ->
     start_key = graph.nearest_node(2490.0, -1668.0, z=13.0)
     gx, gy = target if target is not None else (1480.0, -1740.0)
     goal_key = graph.nearest_node(gx, gy, z=None)
-    keys = graph.astar_route(start_key, goal_key)
+    keys = graph.astar_route(
+        start_key,
+        goal_key,
+        avoid_freeways=cfg.avoid_freeways,
+        freeway_penalty=cfg.freeway_penalty,
+    )
     if len(keys) < 2:
         print("Error: no drivable route found between start and goal.", file=sys.stderr)
         return 1
 
-    poly = graph.shifted_polyline_from_nodes(
+    poly, _lanes = graph.shifted_route_from_nodes(
         keys,
         lane_mode=cfg.lane_mode,
         right_lane_offset_m=cfg.right_lane_offset_m,
         oneway_multilane_offset_m=cfg.oneway_multilane_offset_m,
+        smooth_corners=True,
     )
     log_dir = Path(cfg.log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -153,23 +172,29 @@ def run_tune(cfg: AutopilotConfig, cfg_path: Path, target: str, apply_changes: b
     """Analyze a CSV telemetry file or run simulator coordinate-search tuning."""
     if target.lower() == "sim":
         graph = RoadGraph.load_from_dir(cfg.paths_dir)
-        p1 = graph.shifted_polyline_from_nodes(
+        p1, _l1 = graph.shifted_route_from_nodes(
             graph.astar_route(
                 graph.nearest_node(2490.0, -1668.0, z=13.0),
                 graph.nearest_node(1480.0, -1740.0, z=13.0),
+                avoid_freeways=cfg.avoid_freeways,
+                freeway_penalty=cfg.freeway_penalty,
             ),
             lane_mode=cfg.lane_mode,
             right_lane_offset_m=cfg.right_lane_offset_m,
             oneway_multilane_offset_m=cfg.oneway_multilane_offset_m,
+            smooth_corners=True,
         )
-        p2 = graph.shifted_polyline_from_nodes(
+        p2, _l2 = graph.shifted_route_from_nodes(
             graph.astar_route(
                 graph.nearest_node(1415.0, -780.0, z=85.0),
                 graph.nearest_node(866.0, -772.0, z=85.0),
+                avoid_freeways=cfg.avoid_freeways,
+                freeway_penalty=cfg.freeway_penalty,
             ),
             lane_mode=cfg.lane_mode,
             right_lane_offset_m=cfg.right_lane_offset_m,
             oneway_multilane_offset_m=cfg.oneway_multilane_offset_m,
+            smooth_corners=True,
         )
         best_cfg, base_score, best_score = tune_in_simulator([p1, p2], cfg, max_sim_s=140.0)
         print("=== Simulator Coordinate-Search Tuning ===")
@@ -216,11 +241,27 @@ def run_tune(cfg: AutopilotConfig, cfg_path: Path, target: str, apply_changes: b
     return 0
 
 
+def _profile_cfg(base_cfg: AutopilotConfig, is_bike: bool) -> AutopilotConfig:
+    if not is_bike:
+        return base_cfg
+    return replace(
+        base_cfg,
+        cruise_speed_kmh=base_cfg.bike_cruise_speed_kmh,
+        highway_cruise_speed_kmh=max(base_cfg.highway_cruise_speed_kmh, 195.0),
+        min_corner_speed_kmh=base_cfg.bike_min_corner_speed_kmh,
+        right_lane_offset_m=base_cfg.bike_right_lane_offset_m,
+        handbrake_drift_enabled=False,
+        pwm_steer_period_ms=165.0,
+        pwm_steer_min_pulse_ms=48.0,
+    )
+
+
 def _render_hud(
     *,
     status: str,
     route_mode: str,
     lane_mode: str,
+    is_bike: bool,
     recording: bool,
     state: VehicleState,
     track: Optional[TrackMetrics],
@@ -233,17 +274,19 @@ def _render_hud(
     a_box = "A" if keys.key_a else "."
     s_box = "S" if keys.key_s else "."
     d_box = "D" if keys.key_d else "."
+    b_box = "B" if keys.key_space else "."
     rec_tag = "REC" if recording else "---"
     lane_tag = "R" if lane_mode == "right" else "C"
+    veh_tag = "BIKE" if is_bike else "CAR "
     cte_s = f"{track.cte_m:+5.2f}m" if track else "  n/a "
     rem_s = f"{track.remaining_m:6.1f}m" if track else "   n/a "
     car_s = f"{lead.distance_m:4.0f}m@{lead.speed_kmh:3.0f}" if lead.detected else "   ---   "
     line = (
-        f"\r[{status:<7}][{route_mode:<6}/{lane_tag}][{rec_tag}] "
+        f"\r[{status:<7}][{veh_tag}][{route_mode:<6}/{lane_tag}][{rec_tag}] "
         f"spd={state.speed_kmh:5.1f}/{cmd.target_kmh:3.0f}km/h "
         f"cte={cte_s} rem={rem_s} car={car_s} "
         f"u=({cmd.u_steer:+.2f},{cmd.u_throttle:+.2f}) "
-        f"[{w_box}{a_box}{s_box}{d_box}] {tick_ms:.2f}ms   "
+        f"[{w_box}{a_box}{s_box}{d_box}{b_box}] {tick_ms:.2f}ms   "
     )
     print(line, end="", flush=True)
 
@@ -261,7 +304,7 @@ def run_live(
         f"Loaded {len(graph.nodes)} nodes (lane={cfg.lane_mode}, "
         f"cruise={cfg.cruise_speed_kmh:.0f}km/h, acc={cfg.traffic_avoidance}). Starting PAUSED."
     )
-    print("Controls: [F4] Toggle Autopilot | [F5] Toggle CSV Log | [F6] Reroute | [Ctrl+C] Quit")
+    print("Controls: [F5] Toggle Autopilot | [F6] Toggle CSV Log | [F7] Reroute | [Ctrl+C] Quit")
 
     reader = GtaMemoryReader()
     kb: KeyboardDriver = DummyKeyboard(focused=True) if dry_run else XTestKeyboard()
@@ -276,8 +319,10 @@ def run_live(
     signal.signal(signal.SIGINT, _on_sig)
     signal.signal(signal.SIGTERM, _on_sig)
 
-    ctrl = CenterlineController(cfg)
-    pwm = KeyboardPulseModulator(cfg)
+    active_cfg = cfg
+    active_is_bike = False
+    ctrl = CenterlineController(active_cfg)
+    pwm = KeyboardPulseModulator(active_cfg)
 
     engaged = False
     logger: Optional[TelemetryLogger] = None
@@ -307,7 +352,7 @@ def run_live(
             t_start = time.monotonic()
 
             hotkeys = kb.poll_hotkeys()
-            if "F4" in hotkeys:
+            if "F5" in hotkeys:
                 engaged = not engaged
                 if not engaged:
                     kb.release_all()
@@ -315,7 +360,7 @@ def run_live(
                     pwm.reset()
                     last_keys = KeyState()
                     last_lead = LeadVehicleInfo(detected=False)
-            if "F5" in hotkeys:
+            if "F6" in hotkeys:
                 if logger is None:
                     log_dir = Path(cfg.log_dir)
                     log_dir.mkdir(parents=True, exist_ok=True)
@@ -324,7 +369,7 @@ def run_live(
                 else:
                     logger.close()
                     logger = None
-            if "F6" in hotkeys:
+            if "F7" in hotkeys:
                 tracker = None
 
             # Ultra-low-CPU idle wait when PAUSED (no memory reads, 10 Hz hotkey poll only)
@@ -344,7 +389,8 @@ def run_live(
                     _render_hud(
                         status="PAUSED",
                         route_mode=route_mode,
-                        lane_mode=cfg.lane_mode,
+                        lane_mode=active_cfg.lane_mode,
+                        is_bike=active_is_bike,
                         recording=(logger is not None),
                         state=VehicleState(in_vehicle=False),
                         track=None,
@@ -361,6 +407,12 @@ def run_live(
 
             if tick % ctrl_period_ticks == 0:
                 last_state = reader.read_vehicle_state()
+                if last_state.in_vehicle and last_state.is_bike != active_is_bike:
+                    active_is_bike = last_state.is_bike
+                    active_cfg = _profile_cfg(cfg, active_is_bike)
+                    ctrl.cfg = active_cfg
+                    pwm = KeyboardPulseModulator(active_cfg)
+                    tracker = None
                 if reader.pid is not None:
                     seen_game = True
                     game_missing_since = None
@@ -399,18 +451,18 @@ def run_live(
                         last_wp = None
 
                     if tracker is None or wp_changed:
-                        tracker, route_mode = _build_route_tracker(graph, last_state, active_goal, cfg)
+                        tracker, route_mode = _build_route_tracker(graph, last_state, active_goal, active_cfg)
                         if active_goal is not None and wp.active and target is None:
                             route_mode = "WAYPOINT"
                         last_wp = active_goal
 
                     if tracker is not None:
-                        last_track = tracker.update(last_state, cfg)
+                        last_track = tracker.update(last_state, active_cfg)
                         if last_track.arrived:
                             if route_mode == "CRUISE":
-                                tracker, route_mode = _build_route_tracker(graph, last_state, None, cfg)
+                                tracker, route_mode = _build_route_tracker(graph, last_state, None, active_cfg)
                                 if tracker is not None:
-                                    last_track = tracker.update(last_state, cfg)
+                                    last_track = tracker.update(last_state, active_cfg)
                             else:
                                 engaged = False
                                 kb.release_all()
@@ -423,16 +475,20 @@ def run_live(
                                 continue
 
                         if last_track.off_route:
-                            tracker, route_mode = _build_route_tracker(graph, last_state, active_goal, cfg)
+                            tracker, route_mode = _build_route_tracker(graph, last_state, active_goal, active_cfg)
                             if active_goal is not None and wp.active and target is None:
                                 route_mode = "WAYPOINT"
                             if tracker is not None:
-                                last_track = tracker.update(last_state, cfg)
+                                last_track = tracker.update(last_state, active_cfg)
 
-                        if cfg.traffic_avoidance and last_track is not None:
+                        if active_cfg.traffic_avoidance and last_track is not None:
                             npcs = reader.read_nearby_vehicles(last_state)
                             last_lead = detect_lead_vehicle(
-                                last_state, npcs, tracker, s_car=last_track.progress_m
+                                last_state,
+                                npcs,
+                                tracker,
+                                s_car=last_track.progress_m,
+                                approaching_intersection=(last_track.curvature > 0.035),
                             )
                         else:
                             last_lead = LeadVehicleInfo(detected=False)
@@ -454,7 +510,12 @@ def run_live(
                 status = "DRY-RUN" if dry_run else ("AUTO" if can_drive else "HOLD")
 
             if last_state.in_vehicle and tracker is not None and status in ("AUTO", "DRY-RUN", "REV"):
-                last_keys = pwm.step(last_cmd.u_steer, last_cmd.u_throttle, t_start)
+                last_keys = pwm.step(
+                    last_cmd.u_steer,
+                    last_cmd.u_throttle,
+                    t_start,
+                    handbrake=last_cmd.handbrake,
+                )
                 kb.apply(last_keys)
             else:
                 kb.release_all()
@@ -487,7 +548,8 @@ def run_live(
                 _render_hud(
                     status=status,
                     route_mode=route_mode,
-                    lane_mode=cfg.lane_mode,
+                    lane_mode=active_cfg.lane_mode,
+                    is_bike=active_is_bike,
                     recording=(logger is not None),
                     state=last_state,
                     track=last_track,

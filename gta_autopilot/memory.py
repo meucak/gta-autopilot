@@ -27,7 +27,10 @@ VEH_OFFSET_TURN_SPEED = 0x50
 VEH_OFFSET_STEER_ANGLE = 0x494
 VEH_OFFSET_GAS_PEDAL = 0x49C
 VEH_OFFSET_BRAKE_PEDAL = 0x4A0
-VEH_READ_SIZE = 0x4A8
+VEH_OFFSET_HEALTH = 0x4C0
+VEH_OFFSET_SUBCLASS = 0x594
+VEH_READ_SIZE = 0x598
+VEH_MIN_READ_SIZE = 0x4A8
 
 MATRIX_SIZE = 0x40
 _VEC3_STRUCT = struct.Struct("<3f")
@@ -59,6 +62,13 @@ class VehicleState:
     steer_angle: float = 0.0
     gas_pedal: float = 0.0
     brake_pedal: float = 0.0
+    health: float = 1000.0
+    vehicle_subclass: int = 0
+
+    @property
+    def is_bike(self) -> bool:
+        """True for motorcycles/quads/bicycles (GTA SA m_nVehicleSubClass 9 or 10)."""
+        return self.vehicle_subclass in (9, 10)
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +105,7 @@ def parse_matrix(buf: bytes) -> Tuple[float, float, float, float, float, float]:
 
 def parse_vehicle_state(veh_buf: bytes, mat_buf: bytes) -> VehicleState:
     """Decode raw CVehicle and CMatrix byte buffers into VehicleState."""
-    if len(veh_buf) < VEH_READ_SIZE:
+    if len(veh_buf) < VEH_MIN_READ_SIZE:
         raise ValueError(f"CVehicle buffer too short: {len(veh_buf)}")
     fx, fy, fz, x, y, z = parse_matrix(mat_buf)
     vx, vy, vz = _VEC3_STRUCT.unpack_from(veh_buf, VEH_OFFSET_MOVE_SPEED)
@@ -103,6 +113,16 @@ def parse_vehicle_state(veh_buf: bytes, mat_buf: bytes) -> VehicleState:
     (steer_angle,) = _F32_STRUCT.unpack_from(veh_buf, VEH_OFFSET_STEER_ANGLE)
     (gas_pedal,) = _F32_STRUCT.unpack_from(veh_buf, VEH_OFFSET_GAS_PEDAL)
     (brake_pedal,) = _F32_STRUCT.unpack_from(veh_buf, VEH_OFFSET_BRAKE_PEDAL)
+    health = (
+        _F32_STRUCT.unpack_from(veh_buf, VEH_OFFSET_HEALTH)[0]
+        if len(veh_buf) >= VEH_OFFSET_HEALTH + 4
+        else 1000.0
+    )
+    vehicle_subclass = (
+        _U32_STRUCT.unpack_from(veh_buf, VEH_OFFSET_SUBCLASS)[0]
+        if len(veh_buf) >= VEH_OFFSET_SUBCLASS + 4
+        else 0
+    )
 
     vals = (fx, fy, fz, x, y, z, vx, vy, vz, wz, steer_angle, gas_pedal, brake_pedal)
     if not all(math.isfinite(v) for v in vals):
@@ -135,6 +155,8 @@ def parse_vehicle_state(veh_buf: bytes, mat_buf: bytes) -> VehicleState:
         steer_angle=steer_angle,
         gas_pedal=gas_pedal,
         brake_pedal=brake_pedal,
+        health=health if math.isfinite(health) else 1000.0,
+        vehicle_subclass=vehicle_subclass,
     )
 
 

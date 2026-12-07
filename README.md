@@ -1,14 +1,17 @@
-# GTA San Andreas Autonomous Driver (`gta-autopilot` v0.2.0)
+# GTA San Andreas Autonomous Driver (`gta-autopilot` v0.6.4)
 
-Zero-computer-vision, low-CPU autonomous driving system for **GTA San Andreas (1.0 US)** on Linux (Proton/Wine), using the game's internal road & lane graph (`NODES*.DAT` + `CNaviNode`), live process telemetry, `CVehicle Pool` NPC traffic tracking (ACC), Pure Pursuit + Stanley steering, and PWM (*bas-çek*) `W/A/S/D` keyboard pulses.
+Zero-computer-vision, low-CPU autonomous driving system for **GTA San Andreas (1.0 US)** on Linux (Proton/Wine), using the game's internal road & lane graph (`NODES*.DAT` + `CNaviNode`), live process telemetry, `CVehicle Pool` NPC traffic tracking (ACC), Pure Pursuit + Stanley steering, and PWM (*bas-çek*) `W/A/S/D` + handbrake pulses.
 
 ## Features
-- **Right-Lane Driving & One-Way Legal A\* Routing:** Parses `CPathNode`, `CNaviNode`, and `NaviLinks` across all 64 `NODES*.DAT` files (27,083 main road nodes) to shift paths into the right-hand lane (`2.6 m` on two-way roads, `1.8 m` on multi-lane one-ways) and penalize wrong-way edges.
+- **Right-Lane `CNaviNode` + `NaviLinks` Legal A\* Routing:** Parses `CPathNode`, `CNaviNode`, and `NaviLinks` across all 64 `NODES*.DAT` files (27,083 main road nodes) with Bezier corner smoothing, freeway penalty, and heading-aware nearest-node selection to stay in the legal right-hand lane and penalize wrong-way edges.
 - **In-Game Map Waypoint + Free Cruise:** Automatically routes to the ESC map waypoint (`tRadarTrace` at `0xBA6774`), or continues along the straightest legal road ahead when no waypoint is placed.
-- **Vision-Free Live Telemetry & NPC Traffic ACC:** Reads player vehicle state and nearby NPC vehicles from `CPools::ms_pVehiclePool` (`0xB74494`) via `process_vm_readv` (`/proc/<pid>/mem` fallback) in `<1 ms`, maintaining safe following distance (`9 m + 1.1 s`) and emergency braking (`<= 7.5 m`).
-- **Fast Cruise + Curvature Speed Control:** Cruises up to `105 km/h` with full-throttle acceleration and slows before sharp corners/intersections.
-- **Low-CPU PAUSED Idle & Game Lifecycle:** Polls hotkeys at `10 Hz` (`~0%` memory/CPU load) while `PAUSED`, and supports `--exit-with-game` to exit automatically when `gta_sa.exe` closes.
-- **PWM *Bas-Çek* Keyboard Driver (`XTestKeyboard`):** Sends X11 `W/A/S/D` key pulses only on state transitions, enforces opposing-key mutual exclusion, pauses when unfocused or on foot, and releases all keys safely on exit.
+- **Vision-Free Live Telemetry & NPC Traffic ACC:** Reads player vehicle state and nearby NPC vehicles from `CPools::ms_pVehiclePool` (`0xB74494`) via `process_vm_readv` (`/proc/<pid>/mem` fallback) in `<1 ms`, maintaining safe following distance (`8.5 m + 1.15 s`), intersection cross-traffic yielding, and emergency braking.
+- **Telemetry-Backed Bidirectional Overtaking:** Features TTC-scaled early trigger up to `52 m`, speed-scaled side-lane (`28–52 m`) and oncoming lookahead, left/right multi-lane passing, abeam hold safety (`left_abeam`/`right_abeam`), and a stale-hold ACC guard.
+- **City / Highway Speed Profiles & Cornering Craft:** Drives at `128 km/h` city / `185 km/h` highway (`145 / 195 km/h` on bikes), using a `12 m` chord-smoothed curvature speed planner, real-time heading-angle speed cap, off-throttle corner lift-off, and car handbrake (`Space`) drift tap with `W` release.
+- **Schmitt `W` Latch & Anti-Deadlock Guards:** Uses Schmitt `W` latching with coast-first deceleration, deadlock-free `W<->S` switch cooldown, No-Reverse Brake Guard, and zero stationary steering spam.
+- **Driving Style Recorder (`teach.sh` / `F8`):** Includes a 30 Hz X11 + road/entity/health/speed telemetry recorder and analyzer (`logs/teach_*.csv`, `.json`).
+- **Low-CPU `PAUSED` Idle & Game Lifecycle:** Polls hotkeys at `10 Hz` while `PAUSED`, and integrates with `gta-sa` via `--exit-with-game` to start automatically when GTA San Andreas launches and exit cleanly when `gta_sa.exe` closes.
+- **PWM *Bas-Çek* Keyboard Driver (`XTestKeyboard`):** Sends X11 key pulses on state transitions, enforces opposing-key mutual exclusion, pauses when unfocused or on foot, and releases all keys safely on exit.
 - **Closed-Loop Simulator & Telemetry Tuner:** Includes a 2D bicycle physics simulator, CSV telemetry logging, run quality analysis, and coordinate-search gain tuning.
 
 ## Requirements
@@ -29,9 +32,9 @@ Launch GTA San Andreas, enter a vehicle, and run:
 ./run.sh
 ```
 The autopilot starts in **PAUSED** mode:
-- **`F4`**: Toggle autopilot ON / OFF
-- **`F5`**: Start / stop CSV telemetry logging (`logs/`)
-- **`F6`**: Force route recalculation
+- **`F5`**: Toggle autopilot ON / OFF
+- **`F6`**: Start / stop CSV telemetry logging (`logs/`)
+- **`F7`**: Force route recalculation
 - **`Ctrl+C`**: Exit safely (releases all keys)
 
 Optional flags:
@@ -40,7 +43,14 @@ Optional flags:
 - `--exit-with-game`: Exit cleanly once `gta_sa.exe` closes.
 - `--config PATH`: Use a custom JSON config file (default: `config.json`).
 
-### 3. Closed-Loop Simulator & Parameter Tuning
+### 3. Driving Style Recorder (`F8`)
+Record live manual or autopilot driving alongside road, traffic, health, and key telemetry at 30 Hz:
+```bash
+./teach.sh
+```
+Press **`F8`** in-game to start/stop recording to `logs/teach_YYYYMMDD_HHMMSS.csv` + `.json`.
+
+### 4. Closed-Loop Simulator & Parameter Tuning
 ```bash
 ./run.sh --simulate
 ./run.sh --tune sim

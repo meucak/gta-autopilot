@@ -9,7 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from gta_autopilot.road_graph import EdgeMeta, RoadGraph, RoadNode, polyline_arc_lengths
+from gta_autopilot.road_graph import (
+    EdgeMeta,
+    RoadGraph,
+    RoadNode,
+    polyline_arc_lengths,
+    smooth_corners_bezier,
+)
 
 REAL_PATHS_DIR = Path("/home/toshi/Games/GTA San Andreas/data/Paths")
 
@@ -166,9 +172,73 @@ def test_shifted_polyline_right_lane_vs_oneway_and_center() -> None:
 @pytest.mark.skipif(not REAL_PATHS_DIR.exists(), reason="Real GTA SA Paths directory absent")
 def test_real_san_andreas_cnavinode_oneway_lanes() -> None:
     g = RoadGraph.load_from_dir(REAL_PATHS_DIR)
-    # Verified in NODES12.DAT: (12,4)->(12,6) is legal 2-lane one-way, (12,4)->(12,65) is wrong-way
-    em_ok = g.edge_meta[((12, 4), (12, 6))]
-    em_wrong = g.edge_meta[((12, 4), (12, 65))]
+    # Verified against live GTA SA traffic (NPCs driving 109-122 km/h):
+    # (53,251)->(53,250) is legal 2-lane one-way; reverse is wrong-way
+    em_live_ok = g.edge_meta[((53, 251), (53, 250))]
+    em_live_wrong = g.edge_meta[((53, 250), (53, 251))]
+    assert em_live_ok.fwd_lanes == 2 and em_live_ok.opp_lanes == 0 and not em_live_ok.is_wrong_way
+    assert em_live_wrong.fwd_lanes == 0 and em_live_wrong.opp_lanes == 2 and em_live_wrong.is_wrong_way
+
+    # Area 12 verified directions: (12,4)->(12,65) legal, (12,4)->(12,6) wrong-way
+    em_ok = g.edge_meta[((12, 4), (12, 65))]
+    em_wrong = g.edge_meta[((12, 4), (12, 6))]
     assert em_ok.fwd_lanes == 2 and em_ok.opp_lanes == 0
     assert em_wrong.fwd_lanes == 0 and em_wrong.opp_lanes == 2
+
+
+@pytest.mark.skipif(not REAL_PATHS_DIR.exists(), reason="Real GTA SA Paths directory absent")
+def test_avoid_freeways_prefers_surface_streets() -> None:
+    g = RoadGraph.load_from_dir(REAL_PATHS_DIR)
+    s = g.nearest_node(2048.0, 1003.0, z=10.0)
+    e = g.nearest_node(1584.0, 2676.0, z=10.0)
+    r_free = g.astar_route(s, e, avoid_freeways=False)
+    r_avoid = g.astar_route(s, e, avoid_freeways=True, freeway_penalty=90.0)
+    hwy_free = sum(1 for k in r_free if g.nodes[k].is_highway)
+    hwy_avoid = sum(1 for k in r_avoid if g.nodes[k].is_highway)
+    assert len(r_avoid) > 10
+    assert hwy_avoid <= hwy_free
+
+
+def test_nearest_node_heading_avoids_opposite_carriageway() -> None:
+    # Two parallel one-way carriageways 8m apart:
+    # Southbound lane at x=0 (going -Y), Northbound lane at x=8 (going +Y)
+    nodes = {
+        (0, 0): RoadNode(0, 0, 0.0, 0.0, 10.0, 2.0, 1, 0),
+        (0, 1): RoadNode(0, 1, 0.0, -20.0, 10.0, 2.0, 1, 0),
+        (0, 2): RoadNode(0, 2, 8.0, 0.0, 10.0, 2.0, 1, 0),
+        (0, 3): RoadNode(0, 3, 8.0, 20.0, 10.0, 2.0, 1, 0),
+    }
+    adj = {
+        (0, 0): [(0, 1)],
+        (0, 1): [(0, 0)],
+        (0, 2): [(0, 3)],
+        (0, 3): [(0, 2)],
+    }
+    edge_meta = {
+        ((0, 0), (0, 1)): EdgeMeta(fwd_lanes=2, opp_lanes=0),
+        ((0, 1), (0, 0)): EdgeMeta(fwd_lanes=0, opp_lanes=2),
+        ((0, 2), (0, 3)): EdgeMeta(fwd_lanes=2, opp_lanes=0),
+        ((0, 3), (0, 2)): EdgeMeta(fwd_lanes=0, opp_lanes=2),
+    }
+    g = RoadGraph(nodes, adj, edge_meta=edge_meta)
+    # Car at x=2 (closer to Southbound x=0) but facing North (+Y, heading=pi/2) -> picks Northbound (0, 2)
+    picked = g.nearest_node(2.0, 0.0, z=10.0, heading_rad=math.pi / 2.0)
+    assert picked == (0, 2)
+
+
+def test_smooth_corners_bezier_rounds_90_deg_turn() -> None:
+    pts = [(0.0, 0.0, 10.0), (20.0, 0.0, 10.0), (20.0, 20.0, 10.0)]
+    smoothed, lanes = smooth_corners_bezier(pts, seg_lanes=[1, 2], max_fillet_m=7.0, samples=4)
+    assert len(smoothed) > 3
+    assert len(lanes) == len(smoothed) - 1
+    assert smoothed[0] == (0.0, 0.0, 10.0)
+    assert smoothed[-1] == (20.0, 20.0, 10.0)
+    # All intermediate fillet points stay inside [0, 20] x [0, 20] without overshooting curb
+    for x, y, _z in smoothed:
+        assert 0.0 <= x <= 20.0
+        assert 0.0 <= y <= 20.0
+    # Corner apex (20, 0) was rounded inward so max (x - y) < 20
+    assert max(x - y for x, y, _z in smoothed) < 18.0
+
+
 

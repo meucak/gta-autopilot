@@ -9,8 +9,8 @@ from Xlib.ext import xtest
 
 from gta_autopilot.pwm import KeyState
 
-DRIVE_KEYS = ("w", "a", "s", "d")
-HOTKEYS = ("F4", "F5", "F6")
+DRIVE_KEYS = ("w", "a", "s", "d", "space")
+HOTKEYS = ("F5", "F6", "F7")
 
 
 class KeyboardDriver(Protocol):
@@ -53,6 +53,8 @@ class DummyKeyboard:
             self._set_key("w", False)
         if not keys.key_s:
             self._set_key("s", False)
+        if not keys.key_space:
+            self._set_key("space", False)
 
         if keys.key_a:
             self._set_key("a", True)
@@ -62,6 +64,8 @@ class DummyKeyboard:
             self._set_key("w", True)
         if keys.key_s:
             self._set_key("s", True)
+        if keys.key_space:
+            self._set_key("space", True)
 
     def release_all(self) -> None:
         for k in DRIVE_KEYS:
@@ -136,6 +140,8 @@ class XTestKeyboard:
             changed |= self._emit("w", False)
         if not keys.key_s:
             changed |= self._emit("s", False)
+        if not keys.key_space:
+            changed |= self._emit("space", False)
 
         if keys.key_a:
             changed |= self._emit("a", True)
@@ -145,6 +151,8 @@ class XTestKeyboard:
             changed |= self._emit("w", True)
         if keys.key_s:
             changed |= self._emit("s", True)
+        if keys.key_space:
+            changed |= self._emit("space", True)
 
         if changed:
             self._display.flush()

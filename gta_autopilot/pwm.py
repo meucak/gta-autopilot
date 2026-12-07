@@ -16,6 +16,7 @@ class KeyState:
     key_d: bool = False
     key_w: bool = False
     key_s: bool = False
+    key_space: bool = False
 
 
 class PwmAxis:
@@ -42,7 +43,9 @@ class PwmAxis:
     def evaluate(self, u: float, now_s: float) -> Tuple[bool, bool]:
         """Return (pos_pressed, neg_pressed); never both True."""
         mag = abs(u)
-        if mag < self.deadzone:
+        enter_thresh = self.deadzone
+        exit_thresh = self.deadzone * 0.65
+        if (self._active_sign == 0 and mag < enter_thresh) or (self._active_sign != 0 and mag < exit_thresh):
             self._active_sign = 0
             return (False, False)
 
@@ -90,7 +93,13 @@ class KeyboardPulseModulator:
         self.steer_axis.reset()
         self.throttle_axis.reset()
 
-    def step(self, u_steer: float, u_throttle: float, now_s: float) -> KeyState:
+    def step(
+        self,
+        u_steer: float,
+        u_throttle: float,
+        now_s: float,
+        handbrake: bool = False,
+    ) -> KeyState:
         key_a, key_d = self.steer_axis.evaluate(u_steer, now_s)
         key_w, key_s = self.throttle_axis.evaluate(u_throttle, now_s)
-        return KeyState(key_a=key_a, key_d=key_d, key_w=key_w, key_s=key_s)
+        return KeyState(key_a=key_a, key_d=key_d, key_w=key_w, key_s=key_s, key_space=handbrake)
