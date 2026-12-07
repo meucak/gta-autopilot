@@ -28,9 +28,9 @@ Launch GTA San Andreas, enter a vehicle, and run:
 ./run.sh
 ```
 The autopilot starts in **PAUSED** mode:
-- **`F1`**: Toggle autopilot ON / OFF
-- **`F2`**: Start / stop CSV telemetry logging (`logs/`)
-- **`F3`**: Force route recalculation
+- **`F4`**: Toggle autopilot ON / OFF
+- **`F5`**: Start / stop CSV telemetry logging (`logs/`)
+- **`F6`**: Force route recalculation
 - **`Ctrl+C`**: Exit safely (releases all keys)
 
 Optional flags:

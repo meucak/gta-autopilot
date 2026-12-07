@@ -223,7 +223,7 @@ def run_live(
     print(f"Loading San Andreas road network from {cfg.paths_dir}...")
     graph = RoadGraph.load_from_dir(cfg.paths_dir)
     print(f"Loaded {len(graph.nodes)} nodes. Starting in PAUSED state.")
-    print("Controls: [F1] Toggle Autopilot | [F2] Toggle CSV Log | [F3] Reroute | [Ctrl+C] Quit")
+    print("Controls: [F4] Toggle Autopilot | [F5] Toggle CSV Log | [F6] Reroute | [Ctrl+C] Quit")
 
     reader = GtaMemoryReader()
     kb: KeyboardDriver = DummyKeyboard(focused=True) if dry_run else XTestKeyboard()
@@ -262,13 +262,13 @@ def run_live(
             t_start = time.monotonic()
 
             hotkeys = kb.poll_hotkeys()
-            if "F1" in hotkeys:
+            if "F4" in hotkeys:
                 engaged = not engaged
                 if not engaged:
                     kb.release_all()
                     ctrl.reset()
                     pwm.reset()
-            if "F2" in hotkeys:
+            if "F5" in hotkeys:
                 if logger is None:
                     log_dir = Path(cfg.log_dir)
                     log_dir.mkdir(parents=True, exist_ok=True)
@@ -277,7 +277,7 @@ def run_live(
                 else:
                     logger.close()
                     logger = None
-            if "F3" in hotkeys:
+            if "F6" in hotkeys:
                 tracker = None
 
             if tick % ctrl_period_ticks == 0:
