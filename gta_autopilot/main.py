@@ -1,0 +1,480 @@
+"""CLI entrypoint and 60 Hz live/dry-run/probe/simulate/tune loops for gta-autopilot."""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+from datetime import datetime
+import math
+from pathlib import Path
+import signal
+import sys
+import time
+from typing import Optional, Tuple
+
+from gta_autopilot.config import AutopilotConfig
+from gta_autopilot.controller import CenterlineController, ControlCommand, RouteTracker, TrackMetrics
+from gta_autopilot.keyboard import DummyKeyboard, KeyboardDriver, XTestKeyboard
+from gta_autopilot.memory import GtaMemoryReader, MapWaypoint, VehicleState
+from gta_autopilot.pwm import KeyState, KeyboardPulseModulator
+from gta_autopilot.road_graph import NodeKey, RoadGraph
+from gta_autopilot.sim import run_closed_loop_sim
+from gta_autopilot.telemetry import TelemetryLogger, analyze_run
+from gta_autopilot.tuner import suggest_tuning, tune_in_simulator
+
+
+def parse_target_xy(spec: str) -> Tuple[float, float]:
+    parts = [p.strip() for p in spec.split(",")]
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(f"Expected X,Y coordinates, got {spec!r}")
+    try:
+        return float(parts[0]), float(parts[1])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid X,Y coordinates: {spec!r}") from exc
+
+
+def _build_route_tracker(
+    graph: RoadGraph,
+    state: VehicleState,
+    goal_xy: Optional[Tuple[float, float]],
+) -> Tuple[Optional[RouteTracker], str]:
+    start_key: NodeKey = graph.nearest_node(state.x, state.y, z=state.z)
+    if goal_xy is not None:
+        goal_key = graph.nearest_node(goal_xy[0], goal_xy[1], z=None)
+        keys = graph.astar_route(start_key, goal_key)
+        if len(keys) >= 2:
+            return RouteTracker(graph.polyline_from_nodes(keys)), "TARGET"
+    keys = graph.free_cruise_path(start_key, state.heading, target_length_m=200.0)
+    if len(keys) >= 2:
+        return RouteTracker(graph.polyline_from_nodes(keys)), "CRUISE"
+    return None, "NONE"
+
+
+def run_probe(cfg: AutopilotConfig) -> int:
+    """Read-only diagnostic probe for live GTA SA memory and road graph alignment."""
+    print(f"Loading road graph from {cfg.paths_dir}...")
+    t0 = time.perf_counter()
+    graph = RoadGraph.load_from_dir(cfg.paths_dir)
+    print(f"Loaded {len(graph.nodes)} road nodes in {time.perf_counter() - t0:.2f}s.")
+    print("Attaching read-only to gta_sa.exe (Ctrl+C to exit)...")
+
+    reader = GtaMemoryReader()
+    try:
+        while True:
+            st = reader.read_vehicle_state()
+            wp = reader.read_map_waypoint()
+            pid = reader.pid
+            if pid is None:
+                print("\r[PROBE] Waiting for gta_sa.exe...                    ", end="", flush=True)
+            elif not st.in_vehicle:
+                wp_str = f"WP=({wp.x:.1f},{wp.y:.1f})" if wp.active else "WP=none"
+                print(
+                    f"\r[PROBE] pid={pid} ON FOOT | {wp_str}                  ",
+                    end="",
+                    flush=True,
+                )
+            else:
+                nk = graph.nearest_node(st.x, st.y, z=st.z)
+                n = graph.nodes[nk]
+                ndist = math.hypot(n.x - st.x, n.y - st.y)
+                wp_str = f"WP=({wp.x:.1f},{wp.y:.1f})" if wp.active else "WP=none"
+                print(
+                    f"\r[PROBE] pid={pid} pos=({st.x:.1f},{st.y:.1f},{st.z:.1f}) "
+                    f"hdg={math.degrees(st.heading):+.0f}deg spd={st.speed_kmh:.1f}km/h "
+                    f"node={nk}({ndist:.1f}m) {wp_str}   ",
+                    end="",
+                    flush=True,
+                )
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        print("\nProbe stopped.")
+        return 0
+    finally:
+        reader.detach()
+
+
+def run_simulate(cfg: AutopilotConfig, target: Optional[Tuple[float, float]]) -> int:
+    """Run closed-loop simulator on a real San Andreas route and save telemetry CSV."""
+    graph = RoadGraph.load_from_dir(cfg.paths_dir)
+    start_key = graph.nearest_node(2490.0, -1668.0, z=13.0)
+    gx, gy = target if target is not None else (1480.0, -1740.0)
+    goal_key = graph.nearest_node(gx, gy, z=None)
+    keys = graph.astar_route(start_key, goal_key)
+    if len(keys) < 2:
+        print("Error: no drivable route found between start and goal.", file=sys.stderr)
+        return 1
+
+    poly = graph.polyline_from_nodes(keys)
+    log_dir = Path(cfg.log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = log_dir / f"sim_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+
+    res = run_closed_loop_sim(poly, cfg, max_sim_s=180.0, csv_out=csv_path)
+    print("=== Closed-Loop Simulation Result ===")
+    print(f"Route nodes     : {len(poly)} ({poly[0][:2]} -> {poly[-1][:2]})")
+    print(f"Arrived         : {res.arrived} (remaining {res.remaining_m:.1f} m)")
+    print(f"Sim time        : {res.sim_time_s:.1f} s ({res.steps} ticks @ {cfg.loop_hz} Hz)")
+    print(f"RMS CTE         : {res.rms_cte_m:.3f} m")
+    print(f"P95 CTE         : {res.p95_cte_m:.3f} m")
+    print(f"Max CTE         : {res.max_cte_m:.3f} m")
+    print(f"Steer flip rate : {res.steer_flip_hz:.3f} Hz")
+    print(f"Avg speed       : {res.avg_speed_kmh:.1f} km/h")
+    print(f"Avg tick time   : {res.avg_tick_ms:.4f} ms")
+    print(f"Telemetry CSV   : {csv_path}")
+    return 0 if res.arrived else 1
+
+
+def run_tune(cfg: AutopilotConfig, cfg_path: Path, target: str, apply_changes: bool) -> int:
+    """Analyze a CSV telemetry file or run simulator coordinate-search tuning."""
+    if target.lower() == "sim":
+        graph = RoadGraph.load_from_dir(cfg.paths_dir)
+        p1 = graph.polyline_from_nodes(
+            graph.astar_route(
+                graph.nearest_node(2490.0, -1668.0, z=13.0),
+                graph.nearest_node(1480.0, -1740.0, z=13.0),
+            )
+        )
+        p2 = graph.polyline_from_nodes(
+            graph.astar_route(
+                graph.nearest_node(1415.0, -780.0, z=85.0),
+                graph.nearest_node(866.0, -772.0, z=85.0),
+            )
+        )
+        best_cfg, base_score, best_score = tune_in_simulator([p1, p2], cfg, max_sim_s=140.0)
+        print("=== Simulator Coordinate-Search Tuning ===")
+        print(f"Baseline score : {base_score:.3f}")
+        print(f"Tuned score    : {best_score:.3f}")
+        old_d = cfg.to_dict()
+        new_d = best_cfg.to_dict()
+        diffs = {k: (old_d[k], new_d[k]) for k in old_d if old_d[k] != new_d[k]}
+        if diffs:
+            for k, (ov, nv) in diffs.items():
+                print(f"  {k}: {ov} -> {nv}")
+            if apply_changes:
+                best_cfg.save(cfg_path)
+                print(f"Saved updated config to {cfg_path}")
+        else:
+            print("  Current config is already optimal on benchmark routes.")
+        return 0
+
+    csv_path = Path(target)
+    if not csv_path.exists():
+        print(f"Error: file not found: {csv_path}", file=sys.stderr)
+        return 1
+    metrics = analyze_run(csv_path)
+    advice = suggest_tuning(metrics, cfg)
+    print(f"=== Telemetry Analysis: {csv_path} ===")
+    print(f"Samples         : {metrics.total_samples} ({metrics.duration_s:.1f} s)")
+    print(f"RMS CTE         : {metrics.rms_cte_m:.3f} m")
+    print(f"P95 CTE         : {metrics.p95_cte_m:.3f} m")
+    print(f"Max CTE         : {metrics.max_cte_m:.3f} m")
+    print(f"Steer flip rate : {metrics.steer_flip_hz:.3f} Hz")
+    print(f"Mean speed err  : {metrics.mean_speed_err_kmh:.2f} km/h")
+    print(f"Composite score : {metrics.composite_score:.3f}")
+    print("Recommendations:")
+    for note in advice.notes:
+        print(f"  - {note}")
+    if advice.recommended_changes:
+        for k, v in advice.recommended_changes.items():
+            print(f"  {k} -> {v}")
+        if apply_changes:
+            data = cfg.to_dict()
+            data.update(advice.recommended_changes)
+            AutopilotConfig.from_dict(data).save(cfg_path)
+            print(f"Saved updated config to {cfg_path}")
+    return 0
+
+
+def _render_hud(
+    *,
+    status: str,
+    route_mode: str,
+    recording: bool,
+    state: VehicleState,
+    track: Optional[TrackMetrics],
+    cmd: ControlCommand,
+    keys: KeyState,
+    tick_ms: float,
+) -> None:
+    w_box = "W" if keys.key_w else "."
+    a_box = "A" if keys.key_a else "."
+    s_box = "S" if keys.key_s else "."
+    d_box = "D" if keys.key_d else "."
+    rec_tag = "REC" if recording else "---"
+    cte_s = f"{track.cte_m:+5.2f}m" if track else "  n/a "
+    rem_s = f"{track.remaining_m:6.1f}m" if track else "   n/a "
+    curv_s = f"{track.curvature:.4f}" if track else "0.0000"
+    line = (
+        f"\r[{status:<7}][{route_mode:<6}][{rec_tag}] "
+        f"spd={state.speed_kmh:5.1f}/{cmd.target_kmh:4.0f}km/h "
+        f"cte={cte_s} rem={rem_s} k={curv_s} "
+        f"u=({cmd.u_steer:+.2f},{cmd.u_throttle:+.2f}) "
+        f"[{w_box}{a_box}{s_box}{d_box}] {tick_ms:.2f}ms   "
+    )
+    print(line, end="", flush=True)
+
+
+def run_live(
+    cfg: AutopilotConfig,
+    dry_run: bool,
+    target: Optional[Tuple[float, float]],
+) -> int:
+    """Run live 60 Hz autopilot loop against GTA San Andreas."""
+    print(f"Loading San Andreas road network from {cfg.paths_dir}...")
+    graph = RoadGraph.load_from_dir(cfg.paths_dir)
+    print(f"Loaded {len(graph.nodes)} nodes. Starting in PAUSED state.")
+    print("Controls: [F1] Toggle Autopilot | [F2] Toggle CSV Log | [F3] Reroute | [Ctrl+C] Quit")
+
+    reader = GtaMemoryReader()
+    kb: KeyboardDriver = DummyKeyboard(focused=True) if dry_run else XTestKeyboard()
+    atexit.register(kb.release_all)
+
+    stop_requested = False
+
+    def _on_sig(_signum, _frame) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    ctrl = CenterlineController(cfg)
+    pwm = KeyboardPulseModulator(cfg)
+
+    engaged = False
+    logger: Optional[TelemetryLogger] = None
+    tracker: Optional[RouteTracker] = None
+    route_mode = "NONE"
+    last_wp: Optional[Tuple[float, float]] = None
+
+    dt_tick = 1.0 / cfg.loop_hz
+    ctrl_period_ticks = max(1, cfg.loop_hz // 30)
+    hud_period_ticks = max(1, cfg.loop_hz // 10)
+
+    last_state = VehicleState(in_vehicle=False)
+    last_track: Optional[TrackMetrics] = None
+    last_cmd = ControlCommand(0.0, 0.0, cfg.cruise_speed_kmh, False)
+    last_keys = KeyState()
+
+    tick = 0
+    try:
+        while not stop_requested:
+            t_start = time.monotonic()
+
+            hotkeys = kb.poll_hotkeys()
+            if "F1" in hotkeys:
+                engaged = not engaged
+                if not engaged:
+                    kb.release_all()
+                    ctrl.reset()
+                    pwm.reset()
+            if "F2" in hotkeys:
+                if logger is None:
+                    log_dir = Path(cfg.log_dir)
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    p = log_dir / f"live_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+                    logger = TelemetryLogger(p)
+                else:
+                    logger.close()
+                    logger = None
+            if "F3" in hotkeys:
+                tracker = None
+
+            if tick % ctrl_period_ticks == 0:
+                last_state = reader.read_vehicle_state()
+                wp: MapWaypoint = reader.read_map_waypoint()
+
+                focused = True if dry_run else (kb.is_gta_focused() if cfg.require_game_focus else True)
+                can_drive = engaged and last_state.in_vehicle and focused
+
+                if not can_drive:
+                    kb.release_all()
+                    ctrl.reset()
+                    pwm.reset()
+                    last_keys = KeyState()
+                    last_cmd = ControlCommand(0.0, 0.0, 0.0, False)
+                    status = "PAUSED" if not engaged else ("UNFOCUSED" if not focused else "ON FOOT")
+                else:
+                    active_goal: Optional[Tuple[float, float]] = target
+                    if active_goal is None and wp.active:
+                        active_goal = (wp.x, wp.y)
+
+                    wp_changed = (
+                        active_goal is not None
+                        and (
+                            last_wp is None
+                            or math.hypot(active_goal[0] - last_wp[0], active_goal[1] - last_wp[1]) > 8.0
+                        )
+                    )
+                    if active_goal is None and last_wp is not None and route_mode == "WAYPOINT":
+                        tracker = None
+                        last_wp = None
+
+                    if tracker is None or wp_changed:
+                        tracker, route_mode = _build_route_tracker(graph, last_state, active_goal)
+                        if active_goal is not None and wp.active and target is None:
+                            route_mode = "WAYPOINT"
+                        last_wp = active_goal
+
+                    if tracker is not None:
+                        last_track = tracker.update(last_state, cfg)
+                        if last_track.arrived:
+                            if route_mode == "CRUISE":
+                                tracker, route_mode = _build_route_tracker(graph, last_state, None)
+                                if tracker is not None:
+                                    last_track = tracker.update(last_state, cfg)
+                            else:
+                                engaged = False
+                                kb.release_all()
+                                ctrl.reset()
+                                pwm.reset()
+                                last_keys = KeyState()
+                                last_cmd = ControlCommand(0.0, 0.0, 0.0, False)
+                                status = "ARRIVED"
+                                continue
+
+                        if last_track.off_route:
+                            tracker, route_mode = _build_route_tracker(graph, last_state, active_goal)
+                            if active_goal is not None and wp.active and target is None:
+                                route_mode = "WAYPOINT"
+                            if tracker is not None:
+                                last_track = tracker.update(last_state, cfg)
+
+                        last_cmd = ctrl.compute(
+                            last_state,
+                            last_track,
+                            dt_tick * ctrl_period_ticks,
+                            slow_for_arrival=(route_mode != "CRUISE"),
+                        )
+                        status = "REV" if last_cmd.reversing else ("DRY-RUN" if dry_run else "AUTO")
+                    else:
+                        status = "NO-PATH"
+                        last_cmd = ControlCommand(0.0, 0.0, 0.0, False)
+            else:
+                focused = True if dry_run else (kb.is_gta_focused() if cfg.require_game_focus else True)
+                can_drive = engaged and last_state.in_vehicle and focused and tracker is not None
+                status = (
+                    "PAUSED"
+                    if not engaged
+                    else ("DRY-RUN" if dry_run else ("AUTO" if can_drive else "HOLD"))
+                )
+
+            if engaged and last_state.in_vehicle and tracker is not None and status in ("AUTO", "DRY-RUN", "REV"):
+                last_keys = pwm.step(last_cmd.u_steer, last_cmd.u_throttle, t_start)
+                kb.apply(last_keys)
+            else:
+                kb.release_all()
+                last_keys = KeyState()
+
+            if logger is not None and last_state.in_vehicle and last_track is not None and (tick % ctrl_period_ticks == 0):
+                logger.log_row(
+                    timestamp=t_start,
+                    x=last_state.x,
+                    y=last_state.y,
+                    z=last_state.z,
+                    heading=last_state.heading,
+                    speed_kmh=last_state.speed_kmh,
+                    target_kmh=last_cmd.target_kmh,
+                    yaw_rate=last_state.yaw_rate,
+                    cte_m=last_track.cte_m,
+                    alpha_rad=last_track.alpha_rad,
+                    curvature=last_track.curvature,
+                    u_steer=last_cmd.u_steer,
+                    u_throttle=last_cmd.u_throttle,
+                    key_a=last_keys.key_a,
+                    key_d=last_keys.key_d,
+                    key_w=last_keys.key_w,
+                    key_s=last_keys.key_s,
+                    game_steer_angle=last_state.steer_angle,
+                )
+
+            work_ms = (time.monotonic() - t_start) * 1000.0
+            if tick % hud_period_ticks == 0:
+                _render_hud(
+                    status=status,
+                    route_mode=route_mode,
+                    recording=(logger is not None),
+                    state=last_state,
+                    track=last_track,
+                    cmd=last_cmd,
+                    keys=last_keys,
+                    tick_ms=work_ms,
+                )
+
+            tick += 1
+            sleep_s = dt_tick - (time.monotonic() - t_start)
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
+    finally:
+        kb.release_all()
+        kb.close()
+        reader.detach()
+        if logger is not None:
+            logger.close()
+        print("\nAutopilot exited safely (all keys released).")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gta-autopilot",
+        description="GTA San Andreas centerline autopilot with PWM W/A/S/D control.",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("config.json"),
+        help="Path to JSON configuration file (default: config.json)",
+    )
+    parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="Read-only live memory & road-graph diagnostic mode (no keyboard input)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run full live controller without injecting keyboard events",
+    )
+    parser.add_argument(
+        "--simulate",
+        action="store_true",
+        help="Run closed-loop bicycle simulator on a real San Andreas route",
+    )
+    parser.add_argument(
+        "--tune",
+        type=str,
+        default=None,
+        metavar="CSV_OR_SIM",
+        help="Analyze a CSV log or pass 'sim' to run simulator parameter optimization",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write tuned parameters back to --config when using --tune",
+    )
+    parser.add_argument(
+        "--target",
+        type=parse_target_xy,
+        default=None,
+        metavar="X,Y",
+        help="Manual X,Y world destination override (e.g. --target 1480,-1740)",
+    )
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = AutopilotConfig.load(args.config) if args.config.exists() else AutopilotConfig()
+
+    if args.probe:
+        return run_probe(cfg)
+    if args.simulate:
+        return run_simulate(cfg, args.target)
+    if args.tune is not None:
+        return run_tune(cfg, args.config, args.tune, args.apply)
+    return run_live(cfg, dry_run=args.dry_run, target=args.target)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

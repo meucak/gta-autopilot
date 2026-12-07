@@ -1,0 +1,97 @@
+"""Typed configuration loader, validator, and saver for gta-autopilot."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, fields
+import json
+from pathlib import Path
+from typing import Any
+
+
+@dataclass
+class AutopilotConfig:
+    """Configuration parameters for road graph, controller, PWM, and safety."""
+
+    paths_dir: str = "/home/toshi/Games/GTA San Andreas/data/Paths"
+    loop_hz: int = 60
+
+    cruise_speed_kmh: float = 65.0
+    min_corner_speed_kmh: float = 22.0
+    max_lat_accel_mps2: float = 4.8
+
+    lookahead_min_m: float = 5.5
+    lookahead_max_m: float = 26.0
+    lookahead_speed_gain: float = 0.55
+
+    k_heading: float = 2.05
+    k_cte: float = 0.70
+    k_yaw_damp: float = 0.10
+    speed_steer_damp: float = 0.025
+
+    pwm_steer_period_ms: float = 110.0
+    pwm_steer_min_pulse_ms: float = 28.0
+    pwm_steer_deadzone: float = 0.07
+    pwm_steer_full_hold: float = 0.85
+
+    pwm_throttle_period_ms: float = 180.0
+    pwm_throttle_min_pulse_ms: float = 35.0
+    speed_hysteresis_low_kmh: float = 3.0
+    speed_hysteresis_high_kmh: float = 8.0
+
+    off_route_reroute_m: float = 35.0
+    waypoint_arrival_m: float = 18.0
+
+    stuck_speed_kmh: float = 2.0
+    stuck_timeout_s: float = 2.5
+    stuck_reverse_s: float = 1.0
+
+    require_game_focus: bool = True
+    log_dir: str = "logs"
+
+    def validate(self) -> None:
+        """Validate ranges and physical consistency of configuration fields."""
+        if self.loop_hz < 10 or self.loop_hz > 240:
+            raise ValueError(f"loop_hz must be in [10, 240], got {self.loop_hz}")
+        if self.min_corner_speed_kmh <= 0 or self.cruise_speed_kmh < self.min_corner_speed_kmh:
+            raise ValueError("cruise_speed_kmh must be >= min_corner_speed_kmh > 0")
+        if self.max_lat_accel_mps2 <= 0:
+            raise ValueError("max_lat_accel_mps2 must be > 0")
+        if self.lookahead_min_m <= 0 or self.lookahead_max_m < self.lookahead_min_m:
+            raise ValueError("lookahead_max_m must be >= lookahead_min_m > 0")
+        if not (0.0 <= self.pwm_steer_deadzone < self.pwm_steer_full_hold <= 1.0):
+            raise ValueError("Must satisfy 0 <= pwm_steer_deadzone < pwm_steer_full_hold <= 1")
+        if self.pwm_steer_min_pulse_ms <= 0 or self.pwm_steer_min_pulse_ms >= self.pwm_steer_period_ms:
+            raise ValueError("pwm_steer_min_pulse_ms must be in (0, pwm_steer_period_ms)")
+        if self.pwm_throttle_min_pulse_ms <= 0 or self.pwm_throttle_min_pulse_ms >= self.pwm_throttle_period_ms:
+            raise ValueError("pwm_throttle_min_pulse_ms must be in (0, pwm_throttle_period_ms)")
+        if self.off_route_reroute_m <= 0 or self.waypoint_arrival_m <= 0:
+            raise ValueError("Distance thresholds must be > 0")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return configuration as a plain dictionary."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AutopilotConfig:
+        """Build and validate AutopilotConfig from a mapping, ignoring unknown keys."""
+        valid_names = {f.name for f in fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in valid_names}
+        cfg = cls(**filtered)
+        cfg.validate()
+        return cfg
+
+    @classmethod
+    def load(cls, path: str | Path) -> AutopilotConfig:
+        """Load configuration from a JSON file."""
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return cls.from_dict(data)
+
+    def save(self, path: str | Path) -> None:
+        """Validate and persist configuration to JSON."""
+        self.validate()
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(self.to_dict(), fh, indent=2)
+            fh.write("\n")

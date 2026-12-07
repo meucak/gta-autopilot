@@ -1,0 +1,294 @@
+"""GTA San Andreas 1.0 US process memory reader and binary struct decoders."""
+
+from __future__ import annotations
+
+import ctypes
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import struct
+from typing import Optional, Tuple
+
+# GTA San Andreas 1.0 US (Hoodlum) canonical addresses
+ADDR_PLAYER_PED = 0xB6F5F0
+ADDR_PLAYER_VEH = 0xBA18FC
+ADDR_TARGET_BLIP_HANDLE = 0xBA67F4
+ADDR_RADAR_TRACES = 0xBA86F0
+
+RADAR_TRACE_STRIDE = 0x28
+MAX_RADAR_TRACES = 175
+
+VEH_OFFSET_MATRIX = 0x14
+VEH_OFFSET_MOVE_SPEED = 0x44
+VEH_OFFSET_TURN_SPEED = 0x50
+VEH_OFFSET_STEER_ANGLE = 0x494
+VEH_OFFSET_GAS_PEDAL = 0x49C
+VEH_OFFSET_BRAKE_PEDAL = 0x4A0
+VEH_READ_SIZE = 0x4A8
+
+MATRIX_SIZE = 0x40
+_VEC3_STRUCT = struct.Struct("<3f")
+_F32_STRUCT = struct.Struct("<f")
+_U32_STRUCT = struct.Struct("<I")
+_I32_STRUCT = struct.Struct("<i")
+
+GTA_SPEED_TO_MPS = 50.0
+GTA_SPEED_TO_KMH = 180.0
+GTA_PHYSICS_HZ = 50.0
+
+
+@dataclass(frozen=True, slots=True)
+class VehicleState:
+    """Decoded instantaneous player vehicle telemetry."""
+
+    in_vehicle: bool
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    fx: float = 1.0
+    fy: float = 0.0
+    fz: float = 0.0
+    heading: float = 0.0
+    speed_mps: float = 0.0
+    speed_kmh: float = 0.0
+    forward_speed_mps: float = 0.0
+    yaw_rate: float = 0.0
+    steer_angle: float = 0.0
+    gas_pedal: float = 0.0
+    brake_pedal: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class MapWaypoint:
+    """In-game ESC map target blip state."""
+
+    active: bool
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+
+
+def parse_matrix(buf: bytes) -> Tuple[float, float, float, float, float, float]:
+    """Decode RenderWare CMatrix into (fx, fy, fz, x, y, z)."""
+    if len(buf) < MATRIX_SIZE:
+        raise ValueError(f"CMatrix buffer too short: {len(buf)}")
+    fx, fy, fz = _VEC3_STRUCT.unpack_from(buf, 0x10)
+    x, y, z = _VEC3_STRUCT.unpack_from(buf, 0x30)
+    return fx, fy, fz, x, y, z
+
+
+def parse_vehicle_state(veh_buf: bytes, mat_buf: bytes) -> VehicleState:
+    """Decode raw CVehicle and CMatrix byte buffers into VehicleState."""
+    if len(veh_buf) < VEH_READ_SIZE:
+        raise ValueError(f"CVehicle buffer too short: {len(veh_buf)}")
+    fx, fy, fz, x, y, z = parse_matrix(mat_buf)
+    vx, vy, vz = _VEC3_STRUCT.unpack_from(veh_buf, VEH_OFFSET_MOVE_SPEED)
+    _wx, _wy, wz = _VEC3_STRUCT.unpack_from(veh_buf, VEH_OFFSET_TURN_SPEED)
+    (steer_angle,) = _F32_STRUCT.unpack_from(veh_buf, VEH_OFFSET_STEER_ANGLE)
+    (gas_pedal,) = _F32_STRUCT.unpack_from(veh_buf, VEH_OFFSET_GAS_PEDAL)
+    (brake_pedal,) = _F32_STRUCT.unpack_from(veh_buf, VEH_OFFSET_BRAKE_PEDAL)
+
+    vals = (fx, fy, fz, x, y, z, vx, vy, vz, wz, steer_angle, gas_pedal, brake_pedal)
+    if not all(math.isfinite(v) for v in vals):
+        return VehicleState(in_vehicle=False)
+
+    heading = math.atan2(fy, fx)
+    speed_raw = math.sqrt(vx * vx + vy * vy + vz * vz)
+    speed_mps = speed_raw * GTA_SPEED_TO_MPS
+    speed_kmh = speed_raw * GTA_SPEED_TO_KMH
+
+    f_norm = math.hypot(fx, fy)
+    if f_norm > 1e-6:
+        forward_speed_mps = ((vx * fx + vy * fy) / f_norm) * GTA_SPEED_TO_MPS
+    else:
+        forward_speed_mps = speed_mps
+
+    return VehicleState(
+        in_vehicle=True,
+        x=x,
+        y=y,
+        z=z,
+        fx=fx,
+        fy=fy,
+        fz=fz,
+        heading=heading,
+        speed_mps=speed_mps,
+        speed_kmh=speed_kmh,
+        forward_speed_mps=forward_speed_mps,
+        yaw_rate=wz * GTA_PHYSICS_HZ,
+        steer_angle=steer_angle,
+        gas_pedal=gas_pedal,
+        brake_pedal=brake_pedal,
+    )
+
+
+def parse_radar_trace(trace_buf: bytes, handle: int) -> MapWaypoint:
+    """Decode tRadarTrace entry for target waypoint blip."""
+    if handle == 0 or len(trace_buf) < RADAR_TRACE_STRIDE:
+        return MapWaypoint(active=False)
+    blip_type = trace_buf[0x24]
+    if blip_type == 0:
+        return MapWaypoint(active=False)
+    x, y, z = _VEC3_STRUCT.unpack_from(trace_buf, 0x08)
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+        return MapWaypoint(active=False)
+    return MapWaypoint(active=True, x=x, y=y, z=z)
+
+
+class _Iovec(ctypes.Structure):
+    _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
+
+
+_LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
+_PROCESS_VM_READV = _LIBC.process_vm_readv
+_PROCESS_VM_READV.argtypes = [
+    ctypes.c_int,
+    ctypes.POINTER(_Iovec),
+    ctypes.c_ulong,
+    ctypes.POINTER(_Iovec),
+    ctypes.c_ulong,
+    ctypes.c_ulong,
+]
+_PROCESS_VM_READV.restype = ctypes.c_ssize_t
+
+
+class ProcessReadError(OSError):
+    """Raised when reading target process memory fails."""
+
+
+class LinuxProcessMemory:
+    """Low-overhead Linux process memory reader using process_vm_readv."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = int(pid)
+        self._mem_file = None
+
+    def read_bytes(self, address: int, size: int) -> bytes:
+        """Read exact byte count from target virtual address."""
+        if address <= 0 or size <= 0:
+            raise ProcessReadError(f"Invalid read request addr=0x{address:x} size={size}")
+
+        buf = ctypes.create_string_buffer(size)
+        local_iov = _Iovec(ctypes.addressof(buf), size)
+        remote_iov = _Iovec(ctypes.c_void_p(address), size)
+
+        nread = _PROCESS_VM_READV(
+            self.pid,
+            ctypes.byref(local_iov),
+            1,
+            ctypes.byref(remote_iov),
+            1,
+            0,
+        )
+        if nread == size:
+            return buf.raw
+
+        # Fallback to /proc/<pid>/mem when process_vm_readv returns partial/EPERM
+        try:
+            if self._mem_file is None:
+                self._mem_file = open(f"/proc/{self.pid}/mem", "rb", buffering=0)
+            self._mem_file.seek(address)
+            data = self._mem_file.read(size)
+            if len(data) != size:
+                raise ProcessReadError(
+                    f"Short /proc/{self.pid}/mem read at 0x{address:x}: {len(data)}/{size}"
+                )
+            return data
+        except OSError as exc:
+            raise ProcessReadError(
+                f"Failed reading pid={self.pid} addr=0x{address:x}: {exc}"
+            ) from exc
+
+    def read_uint32(self, address: int) -> int:
+        return _U32_STRUCT.unpack(self.read_bytes(address, 4))[0]
+
+    def read_int32(self, address: int) -> int:
+        return _I32_STRUCT.unpack(self.read_bytes(address, 4))[0]
+
+    def close(self) -> None:
+        if self._mem_file is not None:
+            try:
+                self._mem_file.close()
+            finally:
+                self._mem_file = None
+
+
+def find_gta_sa_pid(proc_root: Path = Path("/proc")) -> Optional[int]:
+    """Scan /proc/<pid>/cmdline for a running gta_sa.exe process."""
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        cmdline_path = entry / "cmdline"
+        try:
+            raw = cmdline_path.read_bytes()
+        except OSError:
+            continue
+        cmd_lower = raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
+        if "gta_sa.exe" in cmd_lower:
+            return int(entry.name)
+    return None
+
+
+class GtaMemoryReader:
+    """High-level resilient GTA SA 1.0 US telemetry & waypoint reader."""
+
+    def __init__(self, pid: Optional[int] = None) -> None:
+        self._pid: Optional[int] = pid
+        self._mem: Optional[LinuxProcessMemory] = LinuxProcessMemory(pid) if pid else None
+
+    @property
+    def pid(self) -> Optional[int]:
+        return self._pid
+
+    def ensure_attached(self) -> bool:
+        """Attach to gta_sa.exe if not attached yet."""
+        if self._mem is not None:
+            return True
+        pid = find_gta_sa_pid()
+        if pid is None:
+            return False
+        self._pid = pid
+        self._mem = LinuxProcessMemory(pid)
+        return True
+
+    def detach(self) -> None:
+        if self._mem is not None:
+            self._mem.close()
+            self._mem = None
+        self._pid = None
+
+    def read_vehicle_state(self) -> VehicleState:
+        """Read current player vehicle state; returns in_vehicle=False on foot or error."""
+        if not self.ensure_attached() or self._mem is None:
+            return VehicleState(in_vehicle=False)
+        try:
+            veh_ptr = self._mem.read_uint32(ADDR_PLAYER_VEH)
+            if veh_ptr < 0x10000:
+                return VehicleState(in_vehicle=False)
+            veh_buf = self._mem.read_bytes(veh_ptr, VEH_READ_SIZE)
+            mat_ptr = _U32_STRUCT.unpack_from(veh_buf, VEH_OFFSET_MATRIX)[0]
+            if mat_ptr < 0x10000:
+                return VehicleState(in_vehicle=False)
+            mat_buf = self._mem.read_bytes(mat_ptr, MATRIX_SIZE)
+            return parse_vehicle_state(veh_buf, mat_buf)
+        except ProcessReadError:
+            self.detach()
+            return VehicleState(in_vehicle=False)
+
+    def read_map_waypoint(self) -> MapWaypoint:
+        """Read active ESC map target blip if set."""
+        if not self.ensure_attached() or self._mem is None:
+            return MapWaypoint(active=False)
+        try:
+            handle = self._mem.read_int32(ADDR_TARGET_BLIP_HANDLE)
+            if handle == 0:
+                return MapWaypoint(active=False)
+            idx = (handle >> 16) & 0xFFFF
+            if idx >= MAX_RADAR_TRACES:
+                return MapWaypoint(active=False)
+            trace_addr = ADDR_RADAR_TRACES + idx * RADAR_TRACE_STRIDE
+            trace_buf = self._mem.read_bytes(trace_addr, RADAR_TRACE_STRIDE)
+            return parse_radar_trace(trace_buf, handle)
+        except ProcessReadError:
+            self.detach()
+            return MapWaypoint(active=False)
