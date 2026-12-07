@@ -7,16 +7,19 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import struct
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 # GTA San Andreas 1.0 US (Hoodlum) canonical addresses
 ADDR_PLAYER_PED = 0xB6F5F0
 ADDR_PLAYER_VEH = 0xBA18FC
-ADDR_TARGET_BLIP_HANDLE = 0xBA67F4
+ADDR_TARGET_BLIP_HANDLE = 0xBA6774
 ADDR_RADAR_TRACES = 0xBA86F0
+ADDR_VEHICLE_POOL = 0xB74494
 
 RADAR_TRACE_STRIDE = 0x28
 MAX_RADAR_TRACES = 175
+VEH_POOL_STRIDE = 0xA18
+_POOL_HDR_STRUCT = struct.Struct("<IIii")
 
 VEH_OFFSET_MATRIX = 0x14
 VEH_OFFSET_MOVE_SPEED = 0x44
@@ -66,6 +69,19 @@ class MapWaypoint:
     x: float = 0.0
     y: float = 0.0
     z: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class NpcVehicle:
+    """Active NPC/traffic vehicle decoded from CVehicle Pool."""
+
+    x: float
+    y: float
+    z: float
+    fx: float
+    fy: float
+    speed_mps: float
+    speed_kmh: float
 
 
 def parse_matrix(buf: bytes) -> Tuple[float, float, float, float, float, float]:
@@ -126,13 +142,34 @@ def parse_radar_trace(trace_buf: bytes, handle: int) -> MapWaypoint:
     """Decode tRadarTrace entry for target waypoint blip."""
     if handle == 0 or len(trace_buf) < RADAR_TRACE_STRIDE:
         return MapWaypoint(active=False)
-    blip_type = trace_buf[0x24]
-    if blip_type == 0:
+    sprite = trace_buf[0x24]
+    blip_type = trace_buf[0x25]
+    if blip_type == 0 or (sprite != 41 and blip_type not in (3, 4)):
         return MapWaypoint(active=False)
     x, y, z = _VEC3_STRUCT.unpack_from(trace_buf, 0x08)
     if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
         return MapWaypoint(active=False)
     return MapWaypoint(active=True, x=x, y=y, z=z)
+
+
+def parse_npc_vehicle(vslice_from_0x14: bytes, mat_buf: bytes) -> Optional[NpcVehicle]:
+    """Decode a 0x40-byte CVehicle slice starting at +0x14 and its CMatrix."""
+    if len(vslice_from_0x14) < 0x40 or len(mat_buf) < MATRIX_SIZE:
+        return None
+    fx, fy, _fz, x, y, z = parse_matrix(mat_buf)
+    vx, vy, vz = _VEC3_STRUCT.unpack_from(vslice_from_0x14, VEH_OFFSET_MOVE_SPEED - VEH_OFFSET_MATRIX)
+    if not all(math.isfinite(v) for v in (fx, fy, x, y, z, vx, vy, vz)):
+        return None
+    speed_raw = math.sqrt(vx * vx + vy * vy + vz * vz)
+    return NpcVehicle(
+        x=x,
+        y=y,
+        z=z,
+        fx=fx,
+        fy=fy,
+        speed_mps=speed_raw * GTA_SPEED_TO_MPS,
+        speed_kmh=speed_raw * GTA_SPEED_TO_KMH,
+    )
 
 
 class _Iovec(ctypes.Structure):
@@ -214,7 +251,7 @@ class LinuxProcessMemory:
 
 
 def find_gta_sa_pid(proc_root: Path = Path("/proc")) -> Optional[int]:
-    """Scan /proc/<pid>/cmdline for a running gta_sa.exe process."""
+    """Scan /proc/<pid>/cmdline for the actual gta_sa.exe process (ignoring wrappers)."""
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -223,8 +260,12 @@ def find_gta_sa_pid(proc_root: Path = Path("/proc")) -> Optional[int]:
             raw = cmdline_path.read_bytes()
         except OSError:
             continue
-        cmd_lower = raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
-        if "gta_sa.exe" in cmd_lower:
+        parts = [p for p in raw.split(b"\x00") if p]
+        if not parts:
+            continue
+        exe = parts[0].decode("utf-8", errors="ignore").strip().strip('"').strip("'").lower()
+        exe_norm = exe.replace("\\", "/")
+        if exe_norm == "gta_sa.exe" or exe_norm.endswith("/gta_sa.exe"):
             return int(entry.name)
     return None
 
@@ -235,6 +276,7 @@ class GtaMemoryReader:
     def __init__(self, pid: Optional[int] = None) -> None:
         self._pid: Optional[int] = pid
         self._mem: Optional[LinuxProcessMemory] = LinuxProcessMemory(pid) if pid else None
+        self._last_player_veh_ptr: int = 0
 
     @property
     def pid(self) -> Optional[int]:
@@ -263,6 +305,7 @@ class GtaMemoryReader:
             return VehicleState(in_vehicle=False)
         try:
             veh_ptr = self._mem.read_uint32(ADDR_PLAYER_VEH)
+            self._last_player_veh_ptr = veh_ptr
             if veh_ptr < 0x10000:
                 return VehicleState(in_vehicle=False)
             veh_buf = self._mem.read_bytes(veh_ptr, VEH_READ_SIZE)
@@ -283,7 +326,7 @@ class GtaMemoryReader:
             handle = self._mem.read_int32(ADDR_TARGET_BLIP_HANDLE)
             if handle == 0:
                 return MapWaypoint(active=False)
-            idx = (handle >> 16) & 0xFFFF
+            idx = handle & 0xFFFF
             if idx >= MAX_RADAR_TRACES:
                 return MapWaypoint(active=False)
             trace_addr = ADDR_RADAR_TRACES + idx * RADAR_TRACE_STRIDE
@@ -292,3 +335,54 @@ class GtaMemoryReader:
         except ProcessReadError:
             self.detach()
             return MapWaypoint(active=False)
+
+    def read_nearby_vehicles(
+        self,
+        player: VehicleState,
+        max_dist_m: float = 90.0,
+        max_dz_m: float = 6.0,
+    ) -> List[NpcVehicle]:
+        """Read nearby active NPC vehicles from GTA SA CVehicle Pool."""
+        if not player.in_vehicle or not self.ensure_attached() or self._mem is None:
+            return []
+        try:
+            pool_ptr = self._mem.read_uint32(ADDR_VEHICLE_POOL)
+            if pool_ptr < 0x10000:
+                return []
+            p_objs, p_map, size, _first_free = _POOL_HDR_STRUCT.unpack(
+                self._mem.read_bytes(pool_ptr, _POOL_HDR_STRUCT.size)
+            )
+            if p_objs < 0x10000 or p_map < 0x10000 or size <= 0 or size > 256:
+                return []
+            bmap = self._mem.read_bytes(p_map, size)
+            player_ptr = self._last_player_veh_ptr
+            max_dist_sq = max_dist_m * max_dist_m
+            out: List[NpcVehicle] = []
+
+            for i in range(size):
+                if (bmap[i] & 0x80) != 0:
+                    continue
+                vptr = p_objs + i * VEH_POOL_STRIDE
+                if vptr == player_ptr:
+                    continue
+                try:
+                    vslice = self._mem.read_bytes(vptr + VEH_OFFSET_MATRIX, 0x40)
+                    mat_ptr = _U32_STRUCT.unpack_from(vslice, 0)[0]
+                    if mat_ptr < 0x10000:
+                        continue
+                    mat_buf = self._mem.read_bytes(mat_ptr, MATRIX_SIZE)
+                except ProcessReadError:
+                    continue
+                npc = parse_npc_vehicle(vslice, mat_buf)
+                if npc is None:
+                    continue
+                if abs(npc.z - player.z) > max_dz_m:
+                    continue
+                dx = npc.x - player.x
+                dy = npc.y - player.y
+                if dx * dx + dy * dy <= max_dist_sq:
+                    out.append(npc)
+            return out
+        except ProcessReadError:
+            self.detach()
+            return []

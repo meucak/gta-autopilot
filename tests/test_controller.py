@@ -7,8 +7,14 @@ import math
 import pytest
 
 from gta_autopilot.config import AutopilotConfig
-from gta_autopilot.controller import CenterlineController, RouteTracker, StuckDetector
-from gta_autopilot.memory import VehicleState
+from gta_autopilot.controller import (
+    CenterlineController,
+    LeadVehicleInfo,
+    RouteTracker,
+    StuckDetector,
+    detect_lead_vehicle,
+)
+from gta_autopilot.memory import NpcVehicle, VehicleState
 
 
 def test_cte_and_steering_sign_conventions() -> None:
@@ -118,4 +124,51 @@ def test_route_tracker_handles_steep_hill_without_stalling() -> None:
     track = tracker.update(st, cfg)
     assert track.progress_m == pytest.approx(55.0, abs=1.0)
     assert track.road_z == pytest.approx(18.25, abs=0.2)
+
+
+def test_detect_lead_vehicle_and_acc_braking() -> None:
+    cfg = AutopilotConfig(cruise_speed_kmh=105.0, follow_min_gap_m=9.0, follow_emergency_gap_m=7.5)
+    poly = [(0.0, 0.0, 10.0), (100.0, 0.0, 10.0), (200.0, 0.0, 10.0)]
+    tracker = RouteTracker(poly)
+    ctrl = CenterlineController(cfg)
+
+    st = VehicleState(
+        in_vehicle=True, x=10.0, y=0.0, z=10.0,
+        fx=1.0, fy=0.0, heading=0.0, speed_mps=20.0, speed_kmh=72.0, forward_speed_mps=20.0,
+    )
+    track = tracker.update(st, cfg)
+
+    # Oncoming car in adjacent lane (y=+5.2m) and car behind (x=2.0) must be ignored
+    npcs_clear = [
+        NpcVehicle(x=35.0, y=5.2, z=10.0, fx=-1.0, fy=0.0, speed_mps=12.0, speed_kmh=43.2),
+        NpcVehicle(x=2.0, y=0.0, z=10.0, fx=1.0, fy=0.0, speed_mps=15.0, speed_kmh=54.0),
+    ]
+    lead_none = detect_lead_vehicle(st, npcs_clear, tracker)
+    assert lead_none.detected is False
+
+    # Open road & far below 105 km/h -> full throttle (u_throttle == 1.0)
+    cmd_free = ctrl.compute(st, track, dt_s=1 / 30.0, lead=lead_none)
+    assert cmd_free.u_throttle == pytest.approx(1.0)
+
+    # Slow lead car 20m ahead -> dist = 20 - 4.5 = 15.5m -> target speed capped well below 105 km/h
+    npcs_ahead = [
+        NpcVehicle(x=30.0, y=0.5, z=10.0, fx=1.0, fy=0.0, speed_mps=10.0, speed_kmh=36.0),
+    ]
+    lead_ahead = detect_lead_vehicle(st, npcs_ahead, tracker)
+    assert lead_ahead.detected is True
+    assert lead_ahead.distance_m == pytest.approx(15.5)
+    cmd_follow = ctrl.compute(st, track, dt_s=1 / 30.0, lead=lead_ahead)
+    assert cmd_follow.target_kmh < 50.0
+    assert cmd_follow.u_throttle < 0.0
+
+    # Emergency gap <= 7.5m -> hard brake (-1.0)
+    npcs_close = [
+        NpcVehicle(x=21.0, y=0.0, z=10.0, fx=1.0, fy=0.0, speed_mps=2.0, speed_kmh=7.2),
+    ]
+    lead_close = detect_lead_vehicle(st, npcs_close, tracker)
+    assert lead_close.detected is True
+    assert lead_close.distance_m == pytest.approx(6.5)
+    cmd_emg = ctrl.compute(st, track, dt_s=1 / 30.0, lead=lead_close)
+    assert cmd_emg.u_throttle == pytest.approx(-1.0)
+
 

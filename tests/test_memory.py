@@ -12,12 +12,15 @@ from gta_autopilot.memory import (
     ADDR_PLAYER_VEH,
     ADDR_RADAR_TRACES,
     ADDR_TARGET_BLIP_HANDLE,
+    ADDR_VEHICLE_POOL,
     RADAR_TRACE_STRIDE,
     LinuxProcessMemory,
     MapWaypoint,
+    NpcVehicle,
     VehicleState,
     find_gta_sa_pid,
     parse_matrix,
+    parse_npc_vehicle,
     parse_radar_trace,
     parse_vehicle_state,
 )
@@ -67,13 +70,14 @@ def test_parse_vehicle_state_from_buffers() -> None:
 def test_parse_radar_trace_waypoint() -> None:
     trace = bytearray(RADAR_TRACE_STRIDE)
     struct.pack_into("<3f", trace, 0x08, 1520.0, -1430.0, 13.5)
-    trace[0x24] = 4  # BLIP_COORD
-    wp = parse_radar_trace(bytes(trace), handle=(3 << 16) | 1)
+    trace[0x24] = 41  # RADAR_SPRITE_WAYPOINT
+    trace[0x25] = 3   # BLIP_COORD
+    wp = parse_radar_trace(bytes(trace), handle=(0xD6 << 16) | 131)
     assert wp == MapWaypoint(active=True, x=1520.0, y=-1430.0, z=13.5)
 
     assert parse_radar_trace(bytes(trace), handle=0).active is False
-    trace[0x24] = 0
-    assert parse_radar_trace(bytes(trace), handle=(3 << 16) | 1).active is False
+    trace[0x25] = 0
+    assert parse_radar_trace(bytes(trace), handle=(0xD6 << 16) | 131).active is False
 
 
 def test_linux_process_memory_reads_own_process() -> None:
@@ -95,12 +99,39 @@ def test_linux_process_memory_reads_own_process() -> None:
 def test_find_gta_sa_pid_from_fake_proc(tmp_path) -> None:
     p1 = tmp_path / "101"
     p1.mkdir()
-    (p1 / "cmdline").write_bytes(b"/usr/bin/python3\x00app.py\x00")
-    p2 = tmp_path / "202"
+    (p1 / "cmdline").write_bytes(b"/usr/bin/bwrap\x00--args\x0081\x00gta_sa.exe\x00")
+    p2 = tmp_path / "102"
     p2.mkdir()
-    (p2 / "cmdline").write_bytes(b"Z:\\home\\toshi\\Games\\GTA San Andreas\\gta_sa.exe\x00")
+    (p2 / "cmdline").write_bytes(b"c:\\windows\\system32\\steam.exe\x00/home/toshi/Games/GTA San Andreas/gta_sa.exe\x00")
+    p3 = tmp_path / "202"
+    p3.mkdir()
+    (p3 / "cmdline").write_bytes(b"Z:\\home\\toshi\\Games\\GTA San Andreas\\gta_sa.exe\x00")
 
     assert find_gta_sa_pid(proc_root=tmp_path) == 202
     assert ADDR_PLAYER_VEH == 0xBA18FC
-    assert ADDR_TARGET_BLIP_HANDLE == 0xBA67F4
+    assert ADDR_TARGET_BLIP_HANDLE == 0xBA6774
     assert ADDR_RADAR_TRACES == 0xBA86F0
+    assert ADDR_VEHICLE_POOL == 0xB74494
+
+
+def test_parse_npc_vehicle_from_buffers() -> None:
+    mat = bytearray(0x40)
+    struct.pack_into("<3f", mat, 0x10, 0.0, 1.0, 0.0)
+    struct.pack_into("<3f", mat, 0x30, 510.0, 2400.0, 29.0)
+
+    # 0x40-byte slice starting at CVehicle + 0x14 (m_vecMoveSpeed at +0x30)
+    vslice = bytearray(0x40)
+    struct.pack_into("<3f", vslice, 0x00, 0x12345678, 0, 0)
+    struct.pack_into("<3f", vslice, 0x30, 0.0, 0.25, 0.0)  # 45 km/h
+
+    npc = parse_npc_vehicle(bytes(vslice), bytes(mat))
+    assert npc == NpcVehicle(
+        x=510.0,
+        y=2400.0,
+        z=29.0,
+        fx=0.0,
+        fy=1.0,
+        speed_mps=pytest.approx(12.5),
+        speed_kmh=pytest.approx(45.0),
+    )
+

@@ -15,18 +15,18 @@ class AutopilotConfig:
     paths_dir: str = "/home/toshi/Games/GTA San Andreas/data/Paths"
     loop_hz: int = 60
 
-    cruise_speed_kmh: float = 65.0
-    min_corner_speed_kmh: float = 22.0
-    max_lat_accel_mps2: float = 4.8
+    cruise_speed_kmh: float = 105.0
+    min_corner_speed_kmh: float = 30.0
+    max_lat_accel_mps2: float = 6.5
 
-    lookahead_min_m: float = 5.5
-    lookahead_max_m: float = 26.0
-    lookahead_speed_gain: float = 0.55
+    lookahead_min_m: float = 6.0
+    lookahead_max_m: float = 32.0
+    lookahead_speed_gain: float = 0.48
 
     k_heading: float = 2.05
-    k_cte: float = 0.70
+    k_cte: float = 1.00
     k_yaw_damp: float = 0.10
-    speed_steer_damp: float = 0.025
+    speed_steer_damp: float = 0.028
 
     pwm_steer_period_ms: float = 110.0
     pwm_steer_min_pulse_ms: float = 28.0
@@ -45,6 +45,16 @@ class AutopilotConfig:
     stuck_timeout_s: float = 2.5
     stuck_reverse_s: float = 1.0
 
+    lane_mode: str = "right"
+    right_lane_offset_m: float = 2.6
+    oneway_multilane_offset_m: float = 1.8
+
+    traffic_avoidance: bool = True
+    follow_min_gap_m: float = 9.0
+    follow_time_headway_s: float = 1.1
+    follow_emergency_gap_m: float = 7.5
+
+    paused_poll_hz: int = 10
     require_game_focus: bool = True
     log_dir: str = "logs"
 
@@ -66,6 +76,14 @@ class AutopilotConfig:
             raise ValueError("pwm_throttle_min_pulse_ms must be in (0, pwm_throttle_period_ms)")
         if self.off_route_reroute_m <= 0 or self.waypoint_arrival_m <= 0:
             raise ValueError("Distance thresholds must be > 0")
+        if self.lane_mode not in ("right", "center"):
+            raise ValueError(f"lane_mode must be 'right' or 'center', got {self.lane_mode!r}")
+        if self.right_lane_offset_m < 0 or self.oneway_multilane_offset_m < 0:
+            raise ValueError("Lane offsets must be >= 0")
+        if self.follow_emergency_gap_m <= 0 or self.follow_min_gap_m < self.follow_emergency_gap_m:
+            raise ValueError("follow_min_gap_m must be >= follow_emergency_gap_m > 0")
+        if self.follow_time_headway_s < 0 or self.paused_poll_hz < 1:
+            raise ValueError("follow_time_headway_s must be >= 0 and paused_poll_hz >= 1")
 
     def to_dict(self) -> dict[str, Any]:
         """Return configuration as a plain dictionary."""

@@ -7,7 +7,7 @@ import math
 from typing import List, Optional, Tuple
 
 from gta_autopilot.config import AutopilotConfig
-from gta_autopilot.memory import VehicleState
+from gta_autopilot.memory import NpcVehicle, VehicleState
 from gta_autopilot.road_graph import Point3D, polyline_arc_lengths
 
 
@@ -56,6 +56,15 @@ class ControlCommand:
     u_throttle: float
     target_kmh: float
     reversing: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class LeadVehicleInfo:
+    """Closest relevant NPC vehicle blocking the forward path or active lane."""
+
+    detected: bool
+    distance_m: float = 999.0
+    speed_kmh: float = 0.0
 
 
 class RouteTracker:
@@ -215,6 +224,76 @@ class RouteTracker:
             road_z=pz,
         )
 
+    def project_ahead(self, x: float, y: float, z: float, s_car: float) -> Optional[Tuple[float, float]]:
+        """Project a point onto the forward route window; returns (ds_ahead, dist_2d) or None."""
+        n_segs = len(self.polyline) - 1
+        win_lo = max(0, self._seg_idx)
+        win_hi = min(n_segs - 1, self._seg_idx + 12)
+        best_dist_sq = float("inf")
+        best_s = -1.0
+        for idx in range(win_lo, win_hi + 1):
+            cost, t, px, py, _pz = self._project_segment(x, y, z, idx)
+            d2 = (x - px) ** 2 + (y - py) ** 2
+            if cost < best_dist_sq + 100.0 and d2 < best_dist_sq:
+                best_dist_sq = d2
+                best_s = self.arc[idx] + t * (self.arc[idx + 1] - self.arc[idx])
+        if best_s < 0.0:
+            return None
+        ds = best_s - s_car
+        if ds <= 0.0:
+            return None
+        return ds, math.sqrt(best_dist_sq)
+
+
+def detect_lead_vehicle(
+    state: VehicleState,
+    npcs: List[NpcVehicle],
+    tracker: Optional[RouteTracker],
+    s_car: float = 0.0,
+    max_range_m: float = 65.0,
+) -> LeadVehicleInfo:
+    """Find the closest NPC vehicle directly ahead in our forward corridor or active lane."""
+    if not state.in_vehicle or not npcs:
+        return LeadVehicleInfo(detected=False)
+
+    f_norm = math.hypot(state.fx, state.fy)
+    if f_norm > 1e-6:
+        fx, fy = state.fx / f_norm, state.fy / f_norm
+    else:
+        fx, fy = math.cos(state.heading), math.sin(state.heading)
+
+    best_dist = float("inf")
+    best_speed = 0.0
+
+    for npc in npcs:
+        if abs(npc.z - state.z) > 4.5:
+            continue
+        dx = npc.x - state.x
+        dy = npc.y - state.y
+        lon = dx * fx + dy * fy
+        lat = abs(-dx * fy + dy * fx)
+
+        cand_dist: Optional[float] = None
+        if 2.5 < lon < 32.0 and lat < 2.6:
+            cand_dist = max(0.5, lon - 4.5)
+
+        if tracker is not None:
+            proj = tracker.project_ahead(npc.x, npc.y, npc.z, s_car)
+            if proj is not None:
+                ds, dist_to_route = proj
+                if 2.5 < ds < max_range_m and dist_to_route < 2.8:
+                    rdist = max(0.5, ds - 4.5)
+                    if cand_dist is None or rdist < cand_dist:
+                        cand_dist = rdist
+
+        if cand_dist is not None and cand_dist < best_dist:
+            best_dist = cand_dist
+            best_speed = npc.speed_kmh
+
+    if best_dist < float("inf"):
+        return LeadVehicleInfo(detected=True, distance_m=best_dist, speed_kmh=best_speed)
+    return LeadVehicleInfo(detected=False)
+
 
 class StuckDetector:
     """Detects zero-progress stalls and commands timed reverse recovery."""
@@ -278,6 +357,7 @@ class CenterlineController:
         track: TrackMetrics,
         dt_s: float,
         slow_for_arrival: bool = True,
+        lead: Optional[LeadVehicleInfo] = None,
     ) -> ControlCommand:
         cfg = self.cfg
 
@@ -304,14 +384,39 @@ class CenterlineController:
         )
         u_steer = clamp(raw_steer / (1.0 + cfg.speed_steer_damp * state.speed_mps), -1.0, 1.0)
 
-        # Throttle / brake with hysteresis deadband
+        # Adaptive cruise / lead-vehicle braking
+        emergency_brake = False
+        if lead is not None and lead.detected:
+            safe_gap = cfg.follow_min_gap_m + cfg.follow_time_headway_s * state.speed_mps
+            if lead.distance_m <= cfg.follow_emergency_gap_m:
+                target_kmh = 0.0
+                emergency_brake = True
+            elif lead.distance_m < safe_gap + 18.0:
+                if lead.distance_m < safe_gap:
+                    ratio = clamp(
+                        (lead.distance_m - cfg.follow_emergency_gap_m)
+                        / max(1.0, safe_gap - cfg.follow_emergency_gap_m),
+                        0.0,
+                        1.0,
+                    )
+                    acc_kmh = lead.speed_kmh * ratio
+                else:
+                    acc_kmh = lead.speed_kmh + (lead.distance_m - safe_gap) * 2.5
+                target_kmh = min(target_kmh, acc_kmh)
+
+        # Throttle / brake with hysteresis deadband and crisp acceleration
         speed_kmh = state.speed_kmh
-        if speed_kmh < target_kmh - cfg.speed_hysteresis_low_kmh:
+        if emergency_brake:
+            u_throttle = -1.0
+        elif speed_kmh < target_kmh - cfg.speed_hysteresis_low_kmh:
             err = target_kmh - speed_kmh
-            u_throttle = clamp(err / 18.0, 0.25, 1.0)
+            if err >= 8.0:
+                u_throttle = 1.0
+            else:
+                u_throttle = clamp(0.45 + (err / 8.0) * 0.55, 0.45, 1.0)
         elif speed_kmh > target_kmh + cfg.speed_hysteresis_high_kmh:
             over = speed_kmh - target_kmh
-            u_throttle = -clamp(over / 16.0, 0.25, 1.0)
+            u_throttle = -clamp(over / 16.0, 0.30, 1.0)
         else:
             u_throttle = 0.0
 

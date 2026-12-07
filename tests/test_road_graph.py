@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from gta_autopilot.road_graph import RoadGraph, RoadNode, polyline_arc_lengths
+from gta_autopilot.road_graph import EdgeMeta, RoadGraph, RoadNode, polyline_arc_lengths
 
 REAL_PATHS_DIR = Path("/home/toshi/Games/GTA San Andreas/data/Paths")
 
@@ -120,3 +120,55 @@ def test_real_san_andreas_graph_and_cross_map_astar() -> None:
     assert arc[-1] > 2500.0
     for x, y, z in pts:
         assert math.isfinite(x) and math.isfinite(y) and math.isfinite(z)
+
+
+def test_shifted_polyline_right_lane_vs_oneway_and_center() -> None:
+    nodes = {
+        (0, 0): RoadNode(0, 0, 0.0, 0.0, 10.0, 2.0, 1, 0),
+        (0, 1): RoadNode(0, 1, 20.0, 0.0, 10.0, 2.0, 1, 0),
+        (0, 2): RoadNode(0, 2, 40.0, 0.0, 10.0, 2.0, 1, 0),
+    }
+    adj = {(0, 0): [(0, 1)], (0, 1): [(0, 2)], (0, 2): []}
+
+    # Two-way road (+X eastbound): right lane shifts South (-Y) by 2.6m
+    g_twoway = RoadGraph(
+        nodes,
+        adj,
+        edge_meta={
+            ((0, 0), (0, 1)): EdgeMeta(fwd_lanes=1, opp_lanes=1),
+            ((0, 1), (0, 2)): EdgeMeta(fwd_lanes=1, opp_lanes=1),
+        },
+    )
+    shifted = g_twoway.shifted_polyline_from_nodes(
+        [(0, 0), (0, 1), (0, 2)], lane_mode="right", right_lane_offset_m=2.6
+    )
+    assert [p[1] for p in shifted] == pytest.approx([-2.6, -2.6, -2.6])
+    center = g_twoway.shifted_polyline_from_nodes(
+        [(0, 0), (0, 1), (0, 2)], lane_mode="center", right_lane_offset_m=2.6
+    )
+    assert [p[1] for p in center] == pytest.approx([0.0, 0.0, 0.0])
+
+    # Single-lane one-way road: stays centered (0.0)
+    g_oneway = RoadGraph(
+        nodes,
+        adj,
+        edge_meta={
+            ((0, 0), (0, 1)): EdgeMeta(fwd_lanes=1, opp_lanes=0),
+            ((0, 1), (0, 2)): EdgeMeta(fwd_lanes=1, opp_lanes=0),
+        },
+    )
+    shifted_ow = g_oneway.shifted_polyline_from_nodes(
+        [(0, 0), (0, 1), (0, 2)], lane_mode="right", right_lane_offset_m=2.6
+    )
+    assert [p[1] for p in shifted_ow] == pytest.approx([0.0, 0.0, 0.0])
+
+
+@pytest.mark.skipif(not REAL_PATHS_DIR.exists(), reason="Real GTA SA Paths directory absent")
+def test_real_san_andreas_cnavinode_oneway_lanes() -> None:
+    g = RoadGraph.load_from_dir(REAL_PATHS_DIR)
+    # Verified in NODES12.DAT: (12,4)->(12,6) is legal 2-lane one-way, (12,4)->(12,65) is wrong-way
+    em_ok = g.edge_meta[((12, 4), (12, 6))]
+    em_wrong = g.edge_meta[((12, 4), (12, 65))]
+    assert em_ok.fwd_lanes == 2 and em_ok.opp_lanes == 0
+    assert em_wrong.fwd_lanes == 0 and em_wrong.opp_lanes == 2
+
