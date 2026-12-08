@@ -187,7 +187,7 @@ class AutopilotConfig:
     @classmethod
     def load(cls, path: str | Path) -> AutopilotConfig:
         """Load configuration from a JSON file."""
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8-sig") as fh:
             data = json.load(fh)
         return cls.from_dict(data)
 

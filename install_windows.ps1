@@ -105,7 +105,7 @@ $ConfigPath = Join-Path $InstallDir "config.json"
 if ($FoundPaths) {
     Write-Host "==> GTA San Andreas yol agi bulundu: $FoundPaths" -ForegroundColor Green
     $ConfigObj = @{ paths_dir = $FoundPaths }
-    $ConfigObj | ConvertTo-Json | Set-Content -Path $ConfigPath -Encoding UTF8
+    [System.IO.File]::WriteAllText($ConfigPath, ($ConfigObj | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
 } else {
     Write-Host "==> UYARI: GTA San Andreas klasoru otomatik bulunamadi." -ForegroundColor Yellow
     Write-Host "    Oyun acikken calistirirsan otomatik bulur veya config.json icine paths_dir yazabilirsin."
