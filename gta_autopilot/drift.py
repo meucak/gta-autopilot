@@ -177,7 +177,11 @@ class DriftController:
         return replace(
             cfg,
             cruise_speed_kmh=min(cfg.cruise_speed_kmh, cfg.drift_cruise_speed_kmh),
-            max_lat_accel_mps2=max(cfg.max_lat_accel_mps2, 7.4),
+            min_corner_speed_kmh=30.0,
+            max_lat_accel_mps2=7.4,
+            speed_hysteresis_low_kmh=8.0,
+            speed_hysteresis_high_kmh=22.0,
+            throttle_switch_cooldown_s=0.40,
             handbrake_drift_enabled=False,
         )
 

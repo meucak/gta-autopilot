@@ -510,9 +510,11 @@ class CenterlineController:
 
         # Real-time heading-angle speed cap so car never demands top speed mid-turn
         abs_alpha = abs(track.alpha_rad)
-        if abs_alpha > 0.16:
+        alpha_thresh = 0.18 if effective_cruise >= 140.0 else 0.16
+        alpha_slope = 2.4 if effective_cruise >= 140.0 else 3.2
+        if abs_alpha > alpha_thresh:
             alpha_cap_kmh = clamp(
-                effective_cruise / (1.0 + 3.2 * (abs_alpha - 0.16)),
+                effective_cruise / (1.0 + alpha_slope * (abs_alpha - alpha_thresh)),
                 cfg.min_corner_speed_kmh,
                 effective_cruise,
             )
@@ -658,7 +660,8 @@ class CenterlineController:
         elif target_kmh < self._smooth_target_kmh and lead is not None and lead.detected:
             self._smooth_target_kmh = target_kmh
         else:
-            self._smooth_target_kmh = 0.25 * target_kmh + 0.75 * self._smooth_target_kmh
+            up_gain = 0.55 if cfg.cruise_speed_kmh >= 140.0 else 0.25
+            self._smooth_target_kmh = up_gain * target_kmh + (1.0 - up_gain) * self._smooth_target_kmh
         target_kmh = self._smooth_target_kmh
 
         # Schmitt-trigger W latch + coast-first deceleration + W<->S switch lockout + No-Reverse Guard
@@ -713,12 +716,14 @@ class CenterlineController:
             u_throttle = 0.0
             self._gas_latched = False
 
+        liftoff_speed = max(cfg.min_corner_speed_kmh + 18.0, 62.0) if cfg.cruise_speed_kmh >= 140.0 else max(cfg.min_corner_speed_kmh + 16.0, 46.0)
+        liftoff_steer = 0.72 if cfg.cruise_speed_kmh >= 140.0 else 0.45
         if (
             (not overtake_active)
             and (not emergency_brake)
             and u_throttle > 0.0
-            and speed_kmh > max(cfg.min_corner_speed_kmh + 16.0, 46.0)
-            and (abs(u_steer) >= 0.45 or abs(track.alpha_rad) >= 0.30)
+            and speed_kmh > liftoff_speed
+            and (abs(u_steer) >= liftoff_steer or abs(track.alpha_rad) >= 0.30)
         ):
             u_throttle = 0.0
             self._gas_latched = False

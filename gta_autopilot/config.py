@@ -15,10 +15,10 @@ class AutopilotConfig:
     paths_dir: str = "/home/toshi/Games/GTA San Andreas/data/Paths"
     loop_hz: int = 60
 
-    cruise_speed_kmh: float = 128.0
-    highway_cruise_speed_kmh: float = 185.0
-    min_corner_speed_kmh: float = 30.0
-    max_lat_accel_mps2: float = 6.4
+    cruise_speed_kmh: float = 158.0
+    highway_cruise_speed_kmh: float = 215.0
+    min_corner_speed_kmh: float = 46.0
+    max_lat_accel_mps2: float = 9.6
 
     lookahead_min_m: float = 5.5
     lookahead_max_m: float = 28.0
@@ -36,9 +36,9 @@ class AutopilotConfig:
 
     pwm_throttle_period_ms: float = 180.0
     pwm_throttle_min_pulse_ms: float = 35.0
-    speed_hysteresis_low_kmh: float = 8.0
-    speed_hysteresis_high_kmh: float = 22.0
-    throttle_switch_cooldown_s: float = 0.40
+    speed_hysteresis_low_kmh: float = 3.0
+    speed_hysteresis_high_kmh: float = 26.0
+    throttle_switch_cooldown_s: float = 0.18
 
     off_route_reroute_m: float = 35.0
     waypoint_arrival_m: float = 18.0
@@ -61,8 +61,8 @@ class AutopilotConfig:
     twoway_overtake_enabled: bool = True
     twoway_overtake_max_lead_kmh: float = 42.0
     twoway_overtake_offset_m: float = 3.5
-    follow_min_gap_m: float = 8.5
-    follow_time_headway_s: float = 1.15
+    follow_min_gap_m: float = 7.0
+    follow_time_headway_s: float = 0.85
     follow_emergency_gap_m: float = 6.0
 
     handbrake_drift_enabled: bool = True
@@ -72,8 +72,8 @@ class AutopilotConfig:
     handbrake_pulse_s: float = 0.42
     handbrake_cooldown_s: float = 0.85
 
-    bike_cruise_speed_kmh: float = 145.0
-    bike_min_corner_speed_kmh: float = 34.0
+    bike_cruise_speed_kmh: float = 175.0
+    bike_min_corner_speed_kmh: float = 50.0
     bike_right_lane_offset_m: float = 2.2
 
     heli_cruise_speed_kmh: float = 130.0
