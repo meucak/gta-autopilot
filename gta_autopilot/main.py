@@ -33,6 +33,97 @@ from gta_autopilot.sim import run_closed_loop_sim
 from gta_autopilot.telemetry import TelemetryLogger, analyze_run
 from gta_autopilot.tuner import suggest_tuning, tune_in_simulator
 
+F8_REC_FLAG = Path("/tmp/gta-autopilot-f8.rec")
+
+
+class _StatusLedOverlay:
+    """Top-left 3-LED click-through X11 status bar (F5, F9, F8): gray=off, blue=on."""
+
+    DOT_SIZE = 9
+    DOT_GAP = 5
+    MARGIN_X = 6
+    MARGIN_Y = 6
+    COLOR_OFF = 0x555B66
+    COLOR_ON = 0x2997FF
+
+    def __init__(self, xdisp: object) -> None:
+        from Xlib import X
+
+        self._X = X
+        self._display = xdisp
+        screen = xdisp.screen()
+        width = 3 * self.DOT_SIZE + 2 * self.DOT_GAP
+        height = self.DOT_SIZE
+        self._win = screen.root.create_window(
+            self.MARGIN_X,
+            self.MARGIN_Y,
+            width,
+            height,
+            0,
+            screen.root_depth,
+            X.InputOutput,
+            X.CopyFromParent,
+            background_pixel=self.COLOR_OFF,
+            override_redirect=True,
+            event_mask=X.ExposureMask,
+        )
+        self._gc = self._win.create_gc(foreground=self.COLOR_OFF, background=self.COLOR_OFF)
+        try:
+            from Xlib.ext import shape as xshape
+
+            if xdisp.has_extension("SHAPE"):
+                pm = self._win.create_pixmap(width, height, 1)
+                gc0 = pm.create_gc(foreground=0, background=0)
+                pm.fill_rectangle(gc0, 0, 0, width, height)
+                gc1 = pm.create_gc(foreground=1, background=0)
+                for idx in range(3):
+                    dx = idx * (self.DOT_SIZE + self.DOT_GAP)
+                    pm.fill_arc(gc1, dx, 0, self.DOT_SIZE - 1, self.DOT_SIZE - 1, 0, 360 * 64)
+                self._win.shape_mask(xshape.SO.Set, xshape.SK.Bounding, 0, 0, pm)
+                self._win.shape_rectangles(xshape.SO.Set, xshape.SK.Input, X.Unsorted, 0, 0, [])
+                gc0.free()
+                gc1.free()
+                pm.free()
+        except Exception:
+            pass
+
+        self._states: Tuple[bool, bool, bool] = (False, False, False)
+        self._win.map()
+        self._win.configure(stack_mode=X.Above)
+        self._draw()
+
+    def _draw(self) -> None:
+        for idx, active in enumerate(self._states):
+            dx = idx * (self.DOT_SIZE + self.DOT_GAP)
+            color = self.COLOR_ON if active else self.COLOR_OFF
+            self._gc.change(foreground=color)
+            self._win.fill_rectangle(self._gc, dx, 0, self.DOT_SIZE, self.DOT_SIZE)
+        self._display.flush()
+
+    def update(self, f5_on: bool, f9_on: bool, f8_on: bool, keep_top: bool = False) -> None:
+        nxt = (bool(f5_on), bool(f9_on), bool(f8_on))
+        changed = nxt != self._states
+        if changed:
+            self._states = nxt
+            self._draw()
+        # Drain pending Expose events without blocking
+        while self._display.pending_events() > 0:
+            ev = self._display.next_event()
+            if ev.type == self._X.Expose:
+                self._draw()
+        if keep_top:
+            self._win.configure(stack_mode=self._X.Above)
+            self._display.flush()
+
+    def close(self) -> None:
+        try:
+            self._gc.free()
+            self._win.unmap()
+            self._win.destroy()
+            self._display.flush()
+        except Exception:
+            pass
+
 
 def parse_target_xy(spec: str) -> Tuple[float, float]:
     parts = [p.strip() for p in spec.split(",")]
@@ -260,8 +351,8 @@ def _profile_cfg(base_cfg: AutopilotConfig, is_bike: bool) -> AutopilotConfig:
         min_corner_speed_kmh=base_cfg.bike_min_corner_speed_kmh,
         right_lane_offset_m=base_cfg.bike_right_lane_offset_m,
         handbrake_drift_enabled=False,
-        pwm_steer_period_ms=165.0,
-        pwm_steer_min_pulse_ms=48.0,
+        pwm_steer_period_ms=200.0,
+        pwm_steer_min_pulse_ms=78.0,
     )
 
 
@@ -394,13 +485,19 @@ def run_live(
         f"cruise={cfg.cruise_speed_kmh:.0f}km/h, acc={cfg.traffic_avoidance}, air=HELI/PLANE). Starting PAUSED."
     )
     print(
-        "Controls: [F5] Toggle Autopilot | [ESC] Pause | [F9] Toggle Drift | "
-        "[F6] Toggle CSV Log | [F7] Reroute | [Ctrl+C] Quit"
+        "Controls: [F5] Autopilot | [ESC] Pause | [F7] Reroute | [F8] Record | [F9] Drift | [Ctrl+C] Quit"
     )
 
     reader = GtaMemoryReader()
     kb: KeyboardDriver = DummyKeyboard(focused=True) if dry_run else XTestKeyboard()
     atexit.register(kb.release_all)
+
+    led_overlay: Optional[_StatusLedOverlay] = None
+    if not dry_run and hasattr(kb, "_display"):
+        try:
+            led_overlay = _StatusLedOverlay(kb._display)
+        except Exception:
+            led_overlay = None
 
     stop_requested = False
 
@@ -491,19 +588,20 @@ def run_live(
                 drift_ctrl.reset()
                 drift_pwm.reset()
                 last_drift_telem = None
-            if "F6" in hotkeys:
-                if logger is None:
-                    log_dir = Path(cfg.log_dir)
-                    log_dir.mkdir(parents=True, exist_ok=True)
-                    p = log_dir / f"live_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-                    logger = TelemetryLogger(p)
-                else:
-                    logger.close()
-                    logger = None
             if "F7" in hotkeys:
                 tracker = None
                 drift_ctrl.reset()
                 flight_ctrl.reset()
+
+            if led_overlay is not None:
+                is_paused_top = (not engaged and paused_ticks % cfg.paused_poll_hz == 0)
+                is_active_top = (engaged and tick % cfg.loop_hz == 0)
+                led_overlay.update(
+                    engaged,
+                    drift_enabled,
+                    F8_REC_FLAG.exists(),
+                    keep_top=(is_paused_top or is_active_top),
+                )
 
             # Ultra-low-CPU idle wait when PAUSED (no memory reads, 10 Hz hotkey poll only)
             if not engaged:
@@ -654,12 +752,16 @@ def run_live(
 
                         if active_cfg.traffic_avoidance and last_track is not None:
                             npcs = reader.read_nearby_vehicles(last_state)
+                            wanted_level = reader.read_wanted_level()
+                            cops = reader.read_nearby_cops(last_state) if wanted_level > 0 else None
                             last_lead = detect_lead_vehicle(
                                 last_state,
                                 npcs,
                                 tracker,
                                 s_car=last_track.progress_m,
                                 approaching_intersection=(last_track.curvature > 0.035),
+                                wanted_level=wanted_level,
+                                cops=cops,
                             )
                         else:
                             last_lead = LeadVehicleInfo(detected=False)
@@ -774,6 +876,8 @@ def run_live(
             if sleep_s > 0.0:
                 time.sleep(sleep_s)
     finally:
+        if led_overlay is not None:
+            led_overlay.close()
         kb.release_all()
         kb.close()
         reader.detach()

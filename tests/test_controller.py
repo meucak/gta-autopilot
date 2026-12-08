@@ -615,6 +615,73 @@ def test_short_lane_jog_does_not_cause_false_curvature_braking() -> None:
     assert cmd.u_throttle >= 0.0
 
 
+def test_police_evasion_gated_by_wanted_level_and_boxed_in_reverse() -> None:
+    cfg = AutopilotConfig()
+    poly = [(0.0, 0.0, 10.0), (200.0, 0.0, 10.0)]
+    tracker = RouteTracker(poly, seg_fwd_lanes=[2])
+    ctrl = CenterlineController(cfg)
+
+    st = VehicleState(
+        in_vehicle=True,
+        x=10.0,
+        y=0.0,
+        z=10.0,
+        fx=1.0,
+        fy=0.0,
+        heading=0.0,
+        speed_mps=15.0,
+        speed_kmh=54.0,
+        forward_speed_mps=15.0,
+    )
+    # Stopped sideways LSPD car 12m ahead on right edge (+lat)
+    cop_car = NpcVehicle(
+        x=22.0,
+        y=-0.5,
+        z=10.0,
+        fx=0.0,
+        fy=1.0,
+        speed_mps=0.0,
+        speed_kmh=0.0,
+        model_id=596,
+    )
+
+    # 1. Wanted == 0 -> normal traffic handling (police_threat False)
+    lead_0 = detect_lead_vehicle(st, [cop_car], tracker, s_car=10.0, wanted_level=0)
+    assert lead_0.police_threat is False
+
+    # 2. Wanted == 2 + clear left lane -> swerve left (+1) without polite braking
+    lead_2 = detect_lead_vehicle(st, [cop_car], tracker, s_car=10.0, wanted_level=2)
+    assert lead_2.police_threat is True
+    assert lead_2.police_evade_dir == 1
+    cmd_evade = ctrl.compute(st, tracker.update(st, cfg), dt_s=0.05, lead=lead_2)
+    assert cmd_evade.reversing is False
+    assert cmd_evade.dodge_offset_m > 0.0
+    assert cmd_evade.u_throttle >= 0.0
+
+    # 3. Boxed in (< 6m ahead, slow speed, both sides blocked) -> immediate reverse escape
+    st_slow = VehicleState(
+        in_vehicle=True,
+        x=10.0,
+        y=0.0,
+        z=10.0,
+        fx=1.0,
+        fy=0.0,
+        heading=0.0,
+        speed_mps=2.0,
+        speed_kmh=7.2,
+        forward_speed_mps=2.0,
+    )
+    cop_front = NpcVehicle(x=15.0, y=0.0, z=10.0, fx=0.0, fy=1.0, speed_mps=0.0, speed_kmh=0.0, model_id=596)
+    cop_left = NpcVehicle(x=13.0, y=3.0, z=10.0, fx=1.0, fy=0.0, speed_mps=0.0, speed_kmh=0.0, model_id=596)
+    cop_right = NpcVehicle(x=13.0, y=-3.0, z=10.0, fx=1.0, fy=0.0, speed_mps=0.0, speed_kmh=0.0, model_id=596)
+    lead_box = detect_lead_vehicle(st_slow, [cop_front, cop_left, cop_right], tracker, s_car=10.0, wanted_level=3)
+    assert lead_box.police_threat is True
+    assert lead_box.police_boxed_in is True
+    cmd_rev = ctrl.compute(st_slow, tracker.update(st_slow, cfg), dt_s=0.05, lead=lead_box)
+    assert cmd_rev.reversing is True
+    assert cmd_rev.u_throttle < 0.0
+
+
 
 
 

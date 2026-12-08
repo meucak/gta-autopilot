@@ -14,12 +14,20 @@ ADDR_PLAYER_PED = 0xB6F5F0
 ADDR_PLAYER_VEH = 0xBA18FC
 ADDR_TARGET_BLIP_HANDLE = 0xBA6774
 ADDR_RADAR_TRACES = 0xBA86F0
+ADDR_PED_POOL = 0xB74490
 ADDR_VEHICLE_POOL = 0xB74494
 
 RADAR_TRACE_STRIDE = 0x28
 MAX_RADAR_TRACES = 175
 VEH_POOL_STRIDE = 0xA18
+PED_POOL_STRIDE = 0x7C4
+PED_OFFSET_TYPE = 0x598
+PED_TYPE_COP = 6
+PED_OFFSET_PLAYER_DATA = 0x480
+WANTED_OFFSET_LEVEL = 0x2C
 _POOL_HDR_STRUCT = struct.Struct("<IIii")
+
+POLICE_VEHICLE_MODELS = frozenset({427, 432, 433, 490, 523, 528, 596, 597, 598, 599, 601})
 
 VEH_OFFSET_MATRIX = 0x14
 VEH_OFFSET_MODEL_ID = 0x22
@@ -132,6 +140,24 @@ class NpcVehicle:
     fy: float
     speed_mps: float
     speed_kmh: float
+    vx_mps: float = 0.0
+    vy_mps: float = 0.0
+    model_id: int = 0
+
+    @property
+    def is_police(self) -> bool:
+        """True for law-enforcement vehicles (LSPD/SFPD/LVPD/HPV1000/FBI/Enforcer/SWAT/Tank)."""
+        return self.model_id in POLICE_VEHICLE_MODELS
+
+
+@dataclass(frozen=True, slots=True)
+class NpcPed:
+    """Active NPC pedestrian decoded from CPed Pool."""
+
+    x: float
+    y: float
+    z: float
+    ped_type: int = 0
 
 
 def parse_matrix(buf: bytes) -> Tuple[float, float, float, float, float, float]:
@@ -254,6 +280,7 @@ def parse_npc_vehicle(vslice_from_0x14: bytes, mat_buf: bytes) -> Optional[NpcVe
         return None
     fx, fy, _fz, x, y, z = parse_matrix(mat_buf)
     vx, vy, vz = _VEC3_STRUCT.unpack_from(vslice_from_0x14, VEH_OFFSET_MOVE_SPEED - VEH_OFFSET_MATRIX)
+    model_id = _U16_STRUCT.unpack_from(vslice_from_0x14, VEH_OFFSET_MODEL_ID - VEH_OFFSET_MATRIX)[0]
     if not all(math.isfinite(v) for v in (fx, fy, x, y, z, vx, vy, vz)):
         return None
     speed_raw = math.sqrt(vx * vx + vy * vy + vz * vz)
@@ -265,6 +292,9 @@ def parse_npc_vehicle(vslice_from_0x14: bytes, mat_buf: bytes) -> Optional[NpcVe
         fy=fy,
         speed_mps=speed_raw * GTA_SPEED_TO_MPS,
         speed_kmh=speed_raw * GTA_SPEED_TO_KMH,
+        vx_mps=vx * GTA_SPEED_TO_MPS,
+        vy_mps=vy * GTA_SPEED_TO_MPS,
+        model_id=model_id,
     )
 
 
@@ -481,4 +511,75 @@ class GtaMemoryReader:
             return out
         except ProcessReadError:
             self.detach()
+            return []
+
+    def read_wanted_level(self) -> int:
+        """Read player's current wanted level (0..6) safely."""
+        if not self.ensure_attached() or self._mem is None:
+            return 0
+        try:
+            ped_ptr = self._mem.read_uint32(ADDR_PLAYER_PED)
+            if ped_ptr < 0x10000:
+                return 0
+            pdata_ptr = self._mem.read_uint32(ped_ptr + PED_OFFSET_PLAYER_DATA)
+            if pdata_ptr < 0x10000:
+                return 0
+            wanted_ptr = self._mem.read_uint32(pdata_ptr)
+            if wanted_ptr < 0x10000:
+                return 0
+            wl = self._mem.read_int32(wanted_ptr + WANTED_OFFSET_LEVEL)
+            return max(0, min(6, wl))
+        except ProcessReadError:
+            return 0
+
+    def read_nearby_cops(
+        self,
+        player: VehicleState,
+        max_dist_m: float = 35.0,
+        max_dz_m: float = 4.5,
+    ) -> List[NpcPed]:
+        """Read nearby active cop peds from GTA SA CPed Pool (used only when wanted > 0)."""
+        if not player.in_vehicle or not self.ensure_attached() or self._mem is None:
+            return []
+        try:
+            pool_ptr = self._mem.read_uint32(ADDR_PED_POOL)
+            if pool_ptr < 0x10000:
+                return []
+            p_objs, p_map, size, _first_free = _POOL_HDR_STRUCT.unpack(
+                self._mem.read_bytes(pool_ptr, _POOL_HDR_STRUCT.size)
+            )
+            if p_objs < 0x10000 or p_map < 0x10000 or size <= 0 or size > 256:
+                return []
+            bmap = self._mem.read_bytes(p_map, size)
+            player_ped_ptr = self._mem.read_uint32(ADDR_PLAYER_PED)
+            max_dist_sq = max_dist_m * max_dist_m
+            out: List[NpcPed] = []
+
+            for i in range(size):
+                if (bmap[i] & 0x80) != 0:
+                    continue
+                pptr = p_objs + i * PED_POOL_STRIDE
+                if pptr == player_ped_ptr:
+                    continue
+                try:
+                    mat_ptr = self._mem.read_uint32(pptr + VEH_OFFSET_MATRIX)
+                    if mat_ptr < 0x10000:
+                        continue
+                    ped_type = self._mem.read_uint32(pptr + PED_OFFSET_TYPE)
+                    if ped_type != PED_TYPE_COP:
+                        continue
+                    mat_buf = self._mem.read_bytes(mat_ptr, MATRIX_SIZE)
+                except ProcessReadError:
+                    continue
+                _fx, _fy, _fz, px, py, pz = parse_matrix(mat_buf)
+                if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
+                    continue
+                if abs(pz - player.z) > max_dz_m:
+                    continue
+                dx = px - player.x
+                dy = py - player.y
+                if dx * dx + dy * dy <= max_dist_sq:
+                    out.append(NpcPed(x=px, y=py, z=pz, ped_type=ped_type))
+            return out
+        except ProcessReadError:
             return []

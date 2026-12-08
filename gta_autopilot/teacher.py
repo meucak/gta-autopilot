@@ -13,12 +13,7 @@ import signal
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from Xlib import X, XK, display as xdisplay
-
-try:
-    from Xlib.ext import shape as xshape
-except Exception:  # pragma: no cover - optional X11 SHAPE extension
-    xshape = None
+from Xlib import XK, display as xdisplay
 
 from gta_autopilot.config import AutopilotConfig
 from gta_autopilot.memory import GtaMemoryReader, NpcVehicle, VehicleState
@@ -343,69 +338,17 @@ class _KeyLoggerX11:
         self._prev_f8 = f8_now
         return state, f8_rising
 
-    def close(self) -> None:
-        try:
-            self._display.close()
-        except Exception:
-            pass
+F8_REC_FLAG = Path("/tmp/gta-autopilot-f8.rec")
 
 
-class _RecDotOverlay:
-    """Tiny top-left red X11 dot shown only while F8 recording is active."""
-
-    SIZE = 10
-
-    def __init__(self, display: xdisplay.Display) -> None:
-        self._display = display
-        screen = display.screen()
-        self._win = screen.root.create_window(
-            8,
-            8,
-            self.SIZE,
-            self.SIZE,
-            0,
-            screen.root_depth,
-            X.InputOutput,
-            X.CopyFromParent,
-            background_pixel=0xFF1E1E,
-            override_redirect=True,
-        )
-        self._visible = False
-        if xshape is not None and display.has_extension("SHAPE"):
-            pm = self._win.create_pixmap(self.SIZE, self.SIZE, 1)
-            gc_clear = pm.create_gc(foreground=0, background=0)
-            pm.fill_rectangle(gc_clear, 0, 0, self.SIZE, self.SIZE)
-            gc_set = pm.create_gc(foreground=1, background=0)
-            pm.fill_arc(gc_set, 0, 0, self.SIZE - 1, self.SIZE - 1, 0, 360 * 64)
-            self._win.shape_mask(xshape.SO.Set, xshape.SK.Bounding, 0, 0, pm)
-            self._win.shape_rectangles(xshape.SO.Set, xshape.SK.Input, X.Unsorted, 0, 0, [])
-            gc_clear.free()
-            gc_set.free()
-            pm.free()
-
-    def set_visible(self, visible: bool) -> None:
-        if visible and not self._visible:
-            self._win.map()
-            self._win.configure(stack_mode=X.Above)
-            self._display.flush()
-            self._visible = True
-        elif not visible and self._visible:
-            self._win.unmap()
-            self._display.flush()
-            self._visible = False
-
-    def keep_on_top(self) -> None:
-        if self._visible:
-            self._win.configure(stack_mode=X.Above)
-            self._display.flush()
-
-    def close(self) -> None:
-        try:
-            self.set_visible(False)
-            self._win.destroy()
-            self._display.flush()
-        except Exception:
-            pass
+def _set_f8_rec_flag(active: bool) -> None:
+    try:
+        if active:
+            F8_REC_FLAG.write_text("1\n", encoding="utf-8")
+        elif F8_REC_FLAG.exists():
+            F8_REC_FLAG.unlink()
+    except OSError:
+        pass
 
 
 def run_recorder(cfg: AutopilotConfig) -> int:
@@ -415,12 +358,8 @@ def run_recorder(cfg: AutopilotConfig) -> int:
 
     reader = GtaMemoryReader()
     kl = _KeyLoggerX11()
-    dot: Optional[_RecDotOverlay] = None
-    try:
-        dot = _RecDotOverlay(kl._display)
-    except Exception:
-        dot = None
     stop_flag = False
+    _set_f8_rec_flag(False)
 
     def _on_sig(_s, _f) -> None:
         nonlocal stop_flag
@@ -453,8 +392,7 @@ def run_recorder(cfg: AutopilotConfig) -> int:
         recording = False
         csv_path = None
         sample_count = 0
-        if dot is not None:
-            dot.set_visible(False)
+        _set_f8_rec_flag(False)
 
     try:
         while not stop_flag:
@@ -470,8 +408,7 @@ def run_recorder(cfg: AutopilotConfig) -> int:
                     writer.writerow(TEACH_FIELDS)
                     sample_count = 0
                     recording = True
-                    if dot is not None:
-                        dot.set_visible(True)
+                    _set_f8_rec_flag(True)
                     print(f"\n[TEACH REC STARTED] -> {csv_path}")
                 else:
                     _finish_recording()
@@ -523,8 +460,6 @@ def run_recorder(cfg: AutopilotConfig) -> int:
                 sample_count += 1
                 if sample_count % 30 == 0 and fh is not None:
                     fh.flush()
-                    if dot is not None:
-                        dot.keep_on_top()
                     print(
                         f"\r[TEACH REC] n={sample_count} spd={st.speed_kmh:5.1f}km/h "
                         f"off={rc.right_offset_m:+.2f}m front={ec.front_dist_m:4.1f}m "
@@ -539,8 +474,7 @@ def run_recorder(cfg: AutopilotConfig) -> int:
     finally:
         if recording:
             _finish_recording()
-        if dot is not None:
-            dot.close()
+        _set_f8_rec_flag(False)
         kl.close()
         reader.detach()
     return 0

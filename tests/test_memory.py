@@ -160,9 +160,10 @@ def test_parse_npc_vehicle_from_buffers() -> None:
     struct.pack_into("<3f", mat, 0x10, 0.0, 1.0, 0.0)
     struct.pack_into("<3f", mat, 0x30, 510.0, 2400.0, 29.0)
 
-    # 0x40-byte slice starting at CVehicle + 0x14 (m_vecMoveSpeed at +0x30)
+    # 0x40-byte slice starting at CVehicle + 0x14 (model_id at +0x0E, m_vecMoveSpeed at +0x30)
     vslice = bytearray(0x40)
-    struct.pack_into("<3f", vslice, 0x00, 0x12345678, 0, 0)
+    struct.pack_into("<I", vslice, 0x00, 0x12345678)
+    struct.pack_into("<H", vslice, 0x0E, 596)  # LSPD cruiser
     struct.pack_into("<3f", vslice, 0x30, 0.0, 0.25, 0.0)  # 45 km/h
 
     npc = parse_npc_vehicle(bytes(vslice), bytes(mat))
@@ -174,5 +175,9 @@ def test_parse_npc_vehicle_from_buffers() -> None:
         fy=1.0,
         speed_mps=pytest.approx(12.5),
         speed_kmh=pytest.approx(45.0),
+        vx_mps=pytest.approx(0.0),
+        vy_mps=pytest.approx(12.5),
+        model_id=596,
     )
+    assert npc.is_police is True
 

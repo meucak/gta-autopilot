@@ -60,7 +60,7 @@ def test_xtest_keyboard_initializes_and_releases_safely() -> None:
     try:
         assert set(kb.drive_keycodes.keys()) == {"w", "a", "s", "d", "space", "q", "e", "Up", "Down"}
         assert all(code > 0 for code in kb.drive_keycodes.values())
-        assert set(kb.hotkey_keycodes.keys()) == {"F5", "F6", "F7", "F9", "Escape"}
+        assert set(kb.hotkey_keycodes.keys()) == {"F5", "F7", "F9", "Escape"}
         # Calling release_all when nothing is pressed must be a clean no-op
         kb.release_all()
         assert isinstance(kb.is_gta_focused(), bool)

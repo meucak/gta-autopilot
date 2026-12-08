@@ -29,10 +29,10 @@ class AutopilotConfig:
     k_yaw_damp: float = 0.12
     speed_steer_damp: float = 0.024
 
-    pwm_steer_period_ms: float = 185.0
-    pwm_steer_min_pulse_ms: float = 55.0
-    pwm_steer_deadzone: float = 0.11
-    pwm_steer_full_hold: float = 0.58
+    pwm_steer_period_ms: float = 230.0
+    pwm_steer_min_pulse_ms: float = 92.0
+    pwm_steer_deadzone: float = 0.165
+    pwm_steer_full_hold: float = 0.44
 
     pwm_throttle_period_ms: float = 180.0
     pwm_throttle_min_pulse_ms: float = 35.0

@@ -7,7 +7,7 @@ import math
 from typing import List, Optional, Tuple
 
 from gta_autopilot.config import AutopilotConfig
-from gta_autopilot.memory import NpcVehicle, VehicleState
+from gta_autopilot.memory import NpcPed, NpcVehicle, VehicleState
 from gta_autopilot.road_graph import Point3D, polyline_arc_lengths
 
 
@@ -75,6 +75,9 @@ class LeadVehicleInfo:
     oncoming_clear: bool = True
     left_abeam: bool = False
     right_abeam: bool = False
+    police_threat: bool = False
+    police_evade_dir: int = 0
+    police_boxed_in: bool = False
 
 
 class RouteTracker:
@@ -275,9 +278,11 @@ def detect_lead_vehicle(
     s_car: float = 0.0,
     max_range_m: float = 65.0,
     approaching_intersection: bool = False,
+    wanted_level: int = 0,
+    cops: Optional[List[NpcPed]] = None,
 ) -> LeadVehicleInfo:
-    """Find the closest NPC vehicle directly ahead in our forward corridor or active lane."""
-    if not state.in_vehicle or not npcs:
+    """Find closest blocking NPC vehicle and (when wanted > 0) police roadblocks/shooters."""
+    if not state.in_vehicle or (not npcs and not cops):
         return LeadVehicleInfo(detected=False)
 
     f_norm = math.hypot(state.fx, state.fy)
@@ -294,6 +299,10 @@ def detect_lead_vehicle(
     oncoming_clear = True
     left_abeam = False
     right_abeam = False
+
+    police_threat = False
+    police_threat_dist = float("inf")
+    police_threat_lat = 0.0
 
     side_fwd_m = clamp(state.speed_mps * 1.45, 28.0, 52.0)
     oncoming_fwd_m = max(65.0, state.speed_mps * 2.5)
@@ -322,6 +331,18 @@ def detect_lead_vehicle(
         nf_norm = math.hypot(npc.fx, npc.fy)
         nfx, nfy = (npc.fx / nf_norm, npc.fy / nf_norm) if nf_norm > 1e-6 else (fx, fy)
         npc_align = nfx * fx + nfy * fy
+
+        if wanted_level > 0 and npc.is_police and 1.5 <= lon <= 26.0 and abs(lat) <= 4.2:
+            is_blocking = (
+                npc.speed_kmh < 22.0
+                or abs(npc_align) < 0.55
+                or (npc_align < -0.35 and abs(lat) < 3.5)
+            )
+            if is_blocking and lon < police_threat_dist:
+                police_threat = True
+                police_threat_dist = lon
+                police_threat_lat = lat
+
         if npc_align < -0.3 and 0.0 <= lon <= oncoming_fwd_m and -7.5 <= lat <= -1.5:
             oncoming_clear = False
         # Ignore oncoming traffic in left lane
@@ -369,6 +390,35 @@ def detect_lead_vehicle(
             best_speed = cand_speed
             best_lat = lat
 
+    if wanted_level > 0 and cops:
+        for cop in cops:
+            if abs(cop.z - state.z) > 4.5:
+                continue
+            dx = cop.x - state.x
+            dy = cop.y - state.y
+            lon = dx * fx + dy * fy
+            lat = dx * fy - dy * fx
+            if 1.5 <= lon <= 18.0 and abs(lat) <= 4.0 and lon < police_threat_dist:
+                police_threat = True
+                police_threat_dist = lon
+                police_threat_lat = lat
+
+    police_evade_dir = 0
+    police_boxed_in = False
+    if police_threat:
+        if left_clear and right_clear:
+            # Swerve away from threat's lateral offset (+lat = threat is right -> swerve left +1)
+            police_evade_dir = 1 if police_threat_lat >= 0.0 else -1
+        elif left_clear:
+            police_evade_dir = 1
+        elif right_clear:
+            police_evade_dir = -1
+
+        if police_threat_dist < 9.5 and state.speed_kmh < 14.0 and (
+            (not left_clear and not right_clear) or police_threat_dist < 6.5
+        ):
+            police_boxed_in = True
+
     if best_dist < float("inf"):
         return LeadVehicleInfo(
             detected=True,
@@ -380,6 +430,9 @@ def detect_lead_vehicle(
             oncoming_clear=oncoming_clear,
             left_abeam=left_abeam,
             right_abeam=right_abeam,
+            police_threat=police_threat,
+            police_evade_dir=police_evade_dir,
+            police_boxed_in=police_boxed_in,
         )
     return LeadVehicleInfo(
         detected=False,
@@ -388,6 +441,9 @@ def detect_lead_vehicle(
         oncoming_clear=oncoming_clear,
         left_abeam=left_abeam,
         right_abeam=right_abeam,
+        police_threat=police_threat,
+        police_evade_dir=police_evade_dir,
+        police_boxed_in=police_boxed_in,
     )
 
 
@@ -451,6 +507,9 @@ class CenterlineController:
         self._last_throttle_sign: int = 0
         self._switch_lockout_s: float = 0.0
         self._overtake_hold_s: float = 0.0
+        self._police_rev_rem_s: float = 0.0
+        self._police_rev_cd_s: float = 0.0
+        self._police_rev_steer: float = 0.6
 
     def reset(self) -> None:
         self.stuck.reset()
@@ -462,6 +521,9 @@ class CenterlineController:
         self._last_throttle_sign = 0
         self._switch_lockout_s = 0.0
         self._overtake_hold_s = 0.0
+        self._police_rev_rem_s = 0.0
+        self._police_rev_cd_s = 0.0
+        self._police_rev_steer = 0.6
 
     def _update_handbrake(self, state: VehicleState, track: TrackMetrics, dt_s: float) -> bool:
         cfg = self.cfg
@@ -502,6 +564,24 @@ class CenterlineController:
         lead: Optional[LeadVehicleInfo] = None,
     ) -> ControlCommand:
         cfg = self.cfg
+        if self._police_rev_cd_s > 0.0:
+            self._police_rev_cd_s = max(0.0, self._police_rev_cd_s - max(0.0, dt_s))
+
+        if lead is not None and lead.police_threat and lead.police_boxed_in and self._police_rev_cd_s <= 0.0 and self._police_rev_rem_s <= 0.0:
+            self._police_rev_rem_s = 0.75
+            self._police_rev_cd_s = 2.8
+            self._police_rev_steer = -0.75 if lead.police_evade_dir > 0 else 0.75
+
+        if self._police_rev_rem_s > 0.0:
+            self._police_rev_rem_s = max(0.0, self._police_rev_rem_s - max(0.0, dt_s))
+            return ControlCommand(
+                u_steer=self._police_rev_steer,
+                u_throttle=-0.90,
+                target_kmh=0.0,
+                reversing=True,
+                handbrake=False,
+                dodge_offset_m=0.0,
+            )
 
         # Target speed from upcoming road curvature + highway speed matching
         effective_cruise = cfg.highway_cruise_speed_kmh if track.is_highway else cfg.cruise_speed_kmh
@@ -531,7 +611,14 @@ class CenterlineController:
         desired_dodge = 0.0
         overtake_active = False
         fresh_dodge = False
-        if cfg.dodge_enabled and lead is not None and lead.detected:
+        police_evading = False
+        if lead is not None and lead.police_threat and lead.police_evade_dir != 0:
+            desired_dodge = float(lead.police_evade_dir) * 3.6
+            overtake_active = True
+            fresh_dodge = True
+            police_evading = True
+            self._overtake_hold_s = 1.0
+        elif cfg.dodge_enabled and lead is not None and lead.detected:
             closing_mps = max(0.0, state.speed_mps - lead.speed_kmh / 3.6)
             dyn_trigger_m = clamp(
                 max(cfg.dodge_trigger_dist_m, closing_mps * cfg.dodge_trigger_ttc_s + 8.0),
@@ -633,7 +720,11 @@ class CenterlineController:
         dodging = fresh_dodge
         if lead is not None and lead.detected:
             safe_gap = cfg.follow_min_gap_m + cfg.follow_time_headway_s * state.speed_mps
-            if dodging:
+            if police_evading:
+                if lead.distance_m <= 4.5 and abs(lead.lateral_m) < 1.3:
+                    target_kmh = 0.0
+                    emergency_brake = True
+            elif dodging:
                 emg_dodge_gap = cfg.follow_emergency_gap_m + 0.14 * state.speed_mps
                 if lead.distance_m <= emg_dodge_gap and abs(lead.lateral_m) < 1.6:
                     target_kmh = 0.0
