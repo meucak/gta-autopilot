@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from gta_autopilot.config import AutopilotConfig
-from gta_autopilot.pwm import KeyboardPulseModulator, PwmAxis
+from gta_autopilot.pwm import FlightPulseModulator, KeyboardPulseModulator, PwmAxis
 
 
 def test_pwm_axis_deadzone_full_hold_and_mutual_exclusion() -> None:
@@ -47,3 +47,22 @@ def test_keyboard_pulse_modulator_never_presses_opposing_keys() -> None:
         keys = mod.step(u_steer=u_s, u_throttle=u_t, now_s=t)
         assert not (keys.key_a and keys.key_d)
         assert not (keys.key_w and keys.key_s)
+
+
+def test_flight_pulse_modulator_axes_and_mutual_exclusion() -> None:
+    cfg = AutopilotConfig()
+    fmod = FlightPulseModulator(cfg)
+    for tick in range(120):
+        t = tick / 60.0
+        sign = 1.0 if tick < 60 else -1.0
+        keys = fmod.step(
+            u_throttle=0.8 * sign,
+            u_pitch=0.7 * sign,
+            u_roll=0.7 * sign,
+            u_yaw=0.7 * sign,
+            now_s=t,
+        )
+        assert not (keys.key_w and keys.key_s)
+        assert not (keys.key_up and keys.key_down)
+        assert not (keys.key_a and keys.key_d)
+        assert not (keys.key_q and keys.key_e)

@@ -76,6 +76,16 @@ class AutopilotConfig:
     bike_min_corner_speed_kmh: float = 34.0
     bike_right_lane_offset_m: float = 2.2
 
+    heli_cruise_speed_kmh: float = 130.0
+    heli_min_altitude_m: float = 125.0
+    plane_cruise_speed_kmh: float = 215.0
+    plane_min_altitude_m: float = 175.0
+    aircraft_terrain_clearance_m: float = 65.0
+    aircraft_obstacle_clearance_m: float = 55.0
+    aircraft_restricted_margin_m: float = 140.0
+    flight_pwm_period_ms: float = 130.0
+    flight_pwm_min_pulse_ms: float = 30.0
+
     paused_poll_hz: int = 10
     require_game_focus: bool = True
     log_dir: str = "logs"
@@ -110,6 +120,18 @@ class AutopilotConfig:
             raise ValueError("follow_time_headway_s must be >= 0 and paused_poll_hz >= 1")
         if self.dodge_trigger_ttc_s < 0:
             raise ValueError("dodge_trigger_ttc_s must be >= 0")
+        if self.heli_cruise_speed_kmh <= 0 or self.plane_cruise_speed_kmh <= 0:
+            raise ValueError("Aircraft cruise speeds must be > 0")
+        if self.heli_min_altitude_m <= 0 or self.plane_min_altitude_m <= 0:
+            raise ValueError("Aircraft min altitudes must be > 0")
+        if (
+            self.aircraft_terrain_clearance_m <= 0
+            or self.aircraft_obstacle_clearance_m <= 0
+            or self.aircraft_restricted_margin_m < 0
+        ):
+            raise ValueError("Aircraft clearances must be > 0 and restricted margin >= 0")
+        if self.flight_pwm_min_pulse_ms <= 0 or self.flight_pwm_min_pulse_ms >= self.flight_pwm_period_ms:
+            raise ValueError("flight_pwm_min_pulse_ms must be in (0, flight_pwm_period_ms)")
 
     def to_dict(self) -> dict[str, Any]:
         """Return configuration as a plain dictionary."""

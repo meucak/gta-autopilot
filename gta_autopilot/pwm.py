@@ -17,6 +17,10 @@ class KeyState:
     key_w: bool = False
     key_s: bool = False
     key_space: bool = False
+    key_q: bool = False
+    key_e: bool = False
+    key_up: bool = False
+    key_down: bool = False
 
 
 class PwmAxis:
@@ -103,3 +107,67 @@ class KeyboardPulseModulator:
         key_a, key_d = self.steer_axis.evaluate(u_steer, now_s)
         key_w, key_s = self.throttle_axis.evaluate(u_throttle, now_s)
         return KeyState(key_a=key_a, key_d=key_d, key_w=key_w, key_s=key_s, key_space=handbrake)
+
+
+class FlightPulseModulator:
+    """4-axis PWM modulator for helicopter and airplane flight controls."""
+
+    def __init__(self, cfg: AutopilotConfig) -> None:
+        p_ms = cfg.flight_pwm_period_ms
+        m_ms = cfg.flight_pwm_min_pulse_ms
+        self.throttle_axis = PwmAxis(
+            period_ms=p_ms,
+            min_pulse_ms=m_ms,
+            deadzone=0.06,
+            full_hold=0.75,
+        )
+        self.pitch_axis = PwmAxis(
+            period_ms=p_ms,
+            min_pulse_ms=m_ms,
+            deadzone=0.08,
+            full_hold=0.65,
+        )
+        self.roll_axis = PwmAxis(
+            period_ms=p_ms,
+            min_pulse_ms=m_ms,
+            deadzone=0.08,
+            full_hold=0.65,
+        )
+        self.yaw_axis = PwmAxis(
+            period_ms=p_ms,
+            min_pulse_ms=m_ms,
+            deadzone=0.08,
+            full_hold=0.65,
+        )
+
+    def reset(self) -> None:
+        self.throttle_axis.reset()
+        self.pitch_axis.reset()
+        self.roll_axis.reset()
+        self.yaw_axis.reset()
+
+    def step(
+        self,
+        u_throttle: float,
+        u_pitch: float,
+        u_roll: float,
+        u_yaw: float,
+        now_s: float,
+    ) -> KeyState:
+        key_w, key_s = self.throttle_axis.evaluate(u_throttle, now_s)
+        # +u_pitch = nose UP -> Down arrow; -u_pitch = nose DOWN -> Up arrow
+        key_down, key_up = self.pitch_axis.evaluate(u_pitch, now_s)
+        # +u_roll = bank RIGHT -> D; -u_roll = bank LEFT -> A
+        key_d, key_a = self.roll_axis.evaluate(u_roll, now_s)
+        # +u_yaw = yaw LEFT -> Q; -u_yaw = yaw RIGHT -> E
+        key_q, key_e = self.yaw_axis.evaluate(u_yaw, now_s)
+        return KeyState(
+            key_a=key_a,
+            key_d=key_d,
+            key_w=key_w,
+            key_s=key_s,
+            key_q=key_q,
+            key_e=key_e,
+            key_up=key_up,
+            key_down=key_down,
+        )

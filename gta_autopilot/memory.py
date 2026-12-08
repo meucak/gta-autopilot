@@ -22,6 +22,7 @@ VEH_POOL_STRIDE = 0xA18
 _POOL_HDR_STRUCT = struct.Struct("<IIii")
 
 VEH_OFFSET_MATRIX = 0x14
+VEH_OFFSET_MODEL_ID = 0x22
 VEH_OFFSET_MOVE_SPEED = 0x44
 VEH_OFFSET_TURN_SPEED = 0x50
 VEH_OFFSET_STEER_ANGLE = 0x494
@@ -35,6 +36,7 @@ VEH_MIN_READ_SIZE = 0x4A8
 MATRIX_SIZE = 0x40
 _VEC3_STRUCT = struct.Struct("<3f")
 _F32_STRUCT = struct.Struct("<f")
+_U16_STRUCT = struct.Struct("<H")
 _U32_STRUCT = struct.Struct("<I")
 _I32_STRUCT = struct.Struct("<i")
 
@@ -64,11 +66,34 @@ class VehicleState:
     brake_pedal: float = 0.0
     health: float = 1000.0
     vehicle_subclass: int = 0
+    vx_mps: float = 0.0
+    vy_mps: float = 0.0
+    vz_mps: float = 0.0
+    pitch_rad: float = 0.0
+    roll_rad: float = 0.0
+    pitch_rate: float = 0.0
+    roll_rate: float = 0.0
+    model_id: int = 0
 
     @property
     def is_bike(self) -> bool:
         """True for motorcycles/quads/bicycles (GTA SA m_nVehicleSubClass 9 or 10)."""
         return self.vehicle_subclass in (9, 10)
+
+    @property
+    def is_heli(self) -> bool:
+        """True for helicopters (GTA SA m_nVehicleSubClass 3 or 7)."""
+        return self.vehicle_subclass in (3, 7)
+
+    @property
+    def is_plane(self) -> bool:
+        """True for airplanes (GTA SA m_nVehicleSubClass 4 or 8)."""
+        return self.vehicle_subclass in (4, 8)
+
+    @property
+    def is_aircraft(self) -> bool:
+        """True for helicopters or airplanes."""
+        return self.is_heli or self.is_plane
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,13 +128,26 @@ def parse_matrix(buf: bytes) -> Tuple[float, float, float, float, float, float]:
     return fx, fy, fz, x, y, z
 
 
+def parse_matrix_full(
+    buf: bytes,
+) -> Tuple[float, float, float, float, float, float, float, float, float, float, float, float]:
+    """Decode RenderWare CMatrix into (rx, ry, rz, fx, fy, fz, ux, uy, uz, x, y, z)."""
+    if len(buf) < MATRIX_SIZE:
+        raise ValueError(f"CMatrix buffer too short: {len(buf)}")
+    rx, ry, rz = _VEC3_STRUCT.unpack_from(buf, 0x00)
+    fx, fy, fz = _VEC3_STRUCT.unpack_from(buf, 0x10)
+    ux, uy, uz = _VEC3_STRUCT.unpack_from(buf, 0x20)
+    x, y, z = _VEC3_STRUCT.unpack_from(buf, 0x30)
+    return rx, ry, rz, fx, fy, fz, ux, uy, uz, x, y, z
+
+
 def parse_vehicle_state(veh_buf: bytes, mat_buf: bytes) -> VehicleState:
     """Decode raw CVehicle and CMatrix byte buffers into VehicleState."""
     if len(veh_buf) < VEH_MIN_READ_SIZE:
         raise ValueError(f"CVehicle buffer too short: {len(veh_buf)}")
-    fx, fy, fz, x, y, z = parse_matrix(mat_buf)
+    rx, ry, rz, fx, fy, fz, ux, uy, uz, x, y, z = parse_matrix_full(mat_buf)
     vx, vy, vz = _VEC3_STRUCT.unpack_from(veh_buf, VEH_OFFSET_MOVE_SPEED)
-    _wx, _wy, wz = _VEC3_STRUCT.unpack_from(veh_buf, VEH_OFFSET_TURN_SPEED)
+    wx, wy, wz = _VEC3_STRUCT.unpack_from(veh_buf, VEH_OFFSET_TURN_SPEED)
     (steer_angle,) = _F32_STRUCT.unpack_from(veh_buf, VEH_OFFSET_STEER_ANGLE)
     (gas_pedal,) = _F32_STRUCT.unpack_from(veh_buf, VEH_OFFSET_GAS_PEDAL)
     (brake_pedal,) = _F32_STRUCT.unpack_from(veh_buf, VEH_OFFSET_BRAKE_PEDAL)
@@ -123,8 +161,16 @@ def parse_vehicle_state(veh_buf: bytes, mat_buf: bytes) -> VehicleState:
         if len(veh_buf) >= VEH_OFFSET_SUBCLASS + 4
         else 0
     )
+    model_id = (
+        _U16_STRUCT.unpack_from(veh_buf, VEH_OFFSET_MODEL_ID)[0]
+        if len(veh_buf) >= VEH_OFFSET_MODEL_ID + 2
+        else 0
+    )
 
-    vals = (fx, fy, fz, x, y, z, vx, vy, vz, wz, steer_angle, gas_pedal, brake_pedal)
+    vals = (
+        rx, ry, rz, fx, fy, fz, ux, uy, uz, x, y, z,
+        vx, vy, vz, wx, wy, wz, steer_angle, gas_pedal, brake_pedal,
+    )
     if not all(math.isfinite(v) for v in vals):
         return VehicleState(in_vehicle=False)
 
@@ -138,6 +184,11 @@ def parse_vehicle_state(veh_buf: bytes, mat_buf: bytes) -> VehicleState:
         forward_speed_mps = ((vx * fx + vy * fy) / f_norm) * GTA_SPEED_TO_MPS
     else:
         forward_speed_mps = speed_mps
+
+    pitch_rad = math.asin(max(-1.0, min(1.0, fz)))
+    roll_rad = math.atan2(-rz, uz) if (abs(rz) > 1e-9 or abs(uz) > 1e-9) else 0.0
+    pitch_rate = (wx * rx + wy * ry + wz * rz) * GTA_PHYSICS_HZ
+    roll_rate = (wx * fx + wy * fy + wz * fz) * GTA_PHYSICS_HZ
 
     return VehicleState(
         in_vehicle=True,
@@ -157,6 +208,14 @@ def parse_vehicle_state(veh_buf: bytes, mat_buf: bytes) -> VehicleState:
         brake_pedal=brake_pedal,
         health=health if math.isfinite(health) else 1000.0,
         vehicle_subclass=vehicle_subclass,
+        vx_mps=vx * GTA_SPEED_TO_MPS,
+        vy_mps=vy * GTA_SPEED_TO_MPS,
+        vz_mps=vz * GTA_SPEED_TO_MPS,
+        pitch_rad=pitch_rad,
+        roll_rad=roll_rad,
+        pitch_rate=pitch_rate,
+        roll_rate=roll_rate,
+        model_id=model_id,
     )
 
 

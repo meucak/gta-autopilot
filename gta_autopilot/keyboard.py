@@ -9,8 +9,8 @@ from Xlib.ext import xtest
 
 from gta_autopilot.pwm import KeyState
 
-DRIVE_KEYS = ("w", "a", "s", "d", "space")
-HOTKEYS = ("F5", "F6", "F7")
+DRIVE_KEYS = ("w", "a", "s", "d", "space", "q", "e", "Up", "Down")
+HOTKEYS = ("F5", "F6", "F7", "Escape")
 
 
 class KeyboardDriver(Protocol):
@@ -43,6 +43,10 @@ class DummyKeyboard:
             raise ValueError("Refusing simultaneous A and D")
         if keys.key_w and keys.key_s:
             raise ValueError("Refusing simultaneous W and S")
+        if keys.key_q and keys.key_e:
+            raise ValueError("Refusing simultaneous Q and E")
+        if keys.key_up and keys.key_down:
+            raise ValueError("Refusing simultaneous Up and Down")
 
         # Release before pressing opposing key
         if not keys.key_a:
@@ -55,6 +59,14 @@ class DummyKeyboard:
             self._set_key("s", False)
         if not keys.key_space:
             self._set_key("space", False)
+        if not keys.key_q:
+            self._set_key("q", False)
+        if not keys.key_e:
+            self._set_key("e", False)
+        if not keys.key_up:
+            self._set_key("Up", False)
+        if not keys.key_down:
+            self._set_key("Down", False)
 
         if keys.key_a:
             self._set_key("a", True)
@@ -66,6 +78,14 @@ class DummyKeyboard:
             self._set_key("s", True)
         if keys.key_space:
             self._set_key("space", True)
+        if keys.key_q:
+            self._set_key("q", True)
+        if keys.key_e:
+            self._set_key("e", True)
+        if keys.key_up:
+            self._set_key("Up", True)
+        if keys.key_down:
+            self._set_key("Down", True)
 
     def release_all(self) -> None:
         for k in DRIVE_KEYS:
@@ -129,6 +149,10 @@ class XTestKeyboard:
             raise ValueError("Refusing simultaneous A and D")
         if keys.key_w and keys.key_s:
             raise ValueError("Refusing simultaneous W and S")
+        if keys.key_q and keys.key_e:
+            raise ValueError("Refusing simultaneous Q and E")
+        if keys.key_up and keys.key_down:
+            raise ValueError("Refusing simultaneous Up and Down")
 
         changed = False
         # Releases first so opposing keys can never overlap even for 1 X11 event
@@ -142,6 +166,14 @@ class XTestKeyboard:
             changed |= self._emit("s", False)
         if not keys.key_space:
             changed |= self._emit("space", False)
+        if not keys.key_q:
+            changed |= self._emit("q", False)
+        if not keys.key_e:
+            changed |= self._emit("e", False)
+        if not keys.key_up:
+            changed |= self._emit("Up", False)
+        if not keys.key_down:
+            changed |= self._emit("Down", False)
 
         if keys.key_a:
             changed |= self._emit("a", True)
@@ -153,6 +185,14 @@ class XTestKeyboard:
             changed |= self._emit("s", True)
         if keys.key_space:
             changed |= self._emit("space", True)
+        if keys.key_q:
+            changed |= self._emit("q", True)
+        if keys.key_e:
+            changed |= self._emit("e", True)
+        if keys.key_up:
+            changed |= self._emit("Up", True)
+        if keys.key_down:
+            changed |= self._emit("Down", True)
 
         if changed:
             self._display.flush()

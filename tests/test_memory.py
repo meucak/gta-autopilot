@@ -73,6 +73,39 @@ def test_parse_vehicle_state_from_buffers() -> None:
     st_bike = parse_vehicle_state(bytes(veh_bike), bytes(mat))
     assert st_bike.vehicle_subclass == 9
     assert st_bike.is_bike is True
+    assert st_bike.is_aircraft is False
+
+    # Helicopter (subclass 3) and Plane (subclass 4) with pitch/roll/model_id
+    mat_air = bytearray(0x40)
+    # Pitched up +30 deg around +X right vector: rx=1, fx=0, fy=cos(30), fz=sin(30)
+    pitch = math.radians(30.0)
+    struct.pack_into("<3f", mat_air, 0x00, 1.0, 0.0, 0.0)
+    struct.pack_into("<3f", mat_air, 0x10, 0.0, math.cos(pitch), math.sin(pitch))
+    struct.pack_into("<3f", mat_air, 0x20, 0.0, -math.sin(pitch), math.cos(pitch))
+    struct.pack_into("<3f", mat_air, 0x30, -2640.0, 2520.0, 130.0)
+
+    veh_heli = bytearray(0x598)
+    veh_heli[: len(veh)] = veh
+    struct.pack_into("<H", veh_heli, 0x22, 447)  # Seasparrow
+    struct.pack_into("<3f", veh_heli, 0x44, 0.0, 0.5, 0.1)  # vz=5 m/s
+    struct.pack_into("<I", veh_heli, 0x594, 3)
+    st_heli = parse_vehicle_state(bytes(veh_heli), bytes(mat_air))
+    assert st_heli.is_heli is True
+    assert st_heli.is_plane is False
+    assert st_heli.is_aircraft is True
+    assert st_heli.model_id == 447
+    assert st_heli.vz_mps == pytest.approx(5.0)
+    assert st_heli.pitch_rad == pytest.approx(pitch, abs=1e-4)
+    assert st_heli.roll_rad == pytest.approx(0.0, abs=1e-4)
+
+    veh_plane = bytearray(veh_heli)
+    struct.pack_into("<H", veh_plane, 0x22, 593)  # Dodo
+    struct.pack_into("<I", veh_plane, 0x594, 4)
+    st_plane = parse_vehicle_state(bytes(veh_plane), bytes(mat_air))
+    assert st_plane.is_plane is True
+    assert st_plane.is_heli is False
+    assert st_plane.is_aircraft is True
+    assert st_plane.model_id == 593
 
 
 def test_parse_radar_trace_waypoint() -> None:

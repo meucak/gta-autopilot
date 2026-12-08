@@ -24,7 +24,8 @@ from gta_autopilot.controller import (
 )
 from gta_autopilot.keyboard import DummyKeyboard, KeyboardDriver, XTestKeyboard
 from gta_autopilot.memory import GtaMemoryReader, MapWaypoint, VehicleState, find_gta_sa_pid
-from gta_autopilot.pwm import KeyState, KeyboardPulseModulator
+from gta_autopilot.flight import FlightAutopilot, FlightCommand, TerrainGrid
+from gta_autopilot.pwm import FlightPulseModulator, KeyState, KeyboardPulseModulator
 from gta_autopilot.road_graph import NodeKey, RoadGraph
 from gta_autopilot.sim import run_closed_loop_sim
 from gta_autopilot.telemetry import TelemetryLogger, analyze_run
@@ -111,9 +112,15 @@ def run_probe(cfg: AutopilotConfig) -> int:
                 n = graph.nodes[nk]
                 ndist = math.hypot(n.x - st.x, n.y - st.y)
                 wp_str = f"WP=({wp.x:.1f},{wp.y:.1f})" if wp.active else "WP=none"
+                vtype = "HELI" if st.is_heli else ("PLANE" if st.is_plane else ("BIKE" if st.is_bike else "CAR"))
+                att_str = (
+                    f" p={math.degrees(st.pitch_rad):+.0f} r={math.degrees(st.roll_rad):+.0f}"
+                    if st.is_aircraft
+                    else ""
+                )
                 print(
-                    f"\r[PROBE] pid={pid} pos=({st.x:.1f},{st.y:.1f},{st.z:.1f}) "
-                    f"hdg={math.degrees(st.heading):+.0f}deg spd={st.speed_kmh:.1f}km/h "
+                    f"\r[PROBE] pid={pid} {vtype} pos=({st.x:.1f},{st.y:.1f},{st.z:.1f}) "
+                    f"hdg={math.degrees(st.heading):+.0f}deg{att_str} spd={st.speed_kmh:.1f}km/h "
                     f"node={nk}({ndist:.1f}m) {wp_str}   ",
                     end="",
                     flush=True,
@@ -256,17 +263,28 @@ def _profile_cfg(base_cfg: AutopilotConfig, is_bike: bool) -> AutopilotConfig:
     )
 
 
+def _vehicle_kind(state: VehicleState) -> str:
+    if state.is_heli:
+        return "HELI"
+    if state.is_plane:
+        return "PLANE"
+    if state.is_bike:
+        return "BIKE"
+    return "CAR"
+
+
 def _render_hud(
     *,
     status: str,
     route_mode: str,
     lane_mode: str,
-    is_bike: bool,
+    veh_kind: str,
     recording: bool,
     state: VehicleState,
     track: Optional[TrackMetrics],
     lead: LeadVehicleInfo,
     cmd: ControlCommand,
+    flight_cmd: Optional[FlightCommand],
     keys: KeyState,
     tick_ms: float,
 ) -> None:
@@ -274,10 +292,31 @@ def _render_hud(
     a_box = "A" if keys.key_a else "."
     s_box = "S" if keys.key_s else "."
     d_box = "D" if keys.key_d else "."
-    b_box = "B" if keys.key_space else "."
     rec_tag = "REC" if recording else "---"
+
+    if veh_kind in ("HELI", "PLANE"):
+        q_box = "Q" if keys.key_q else "."
+        e_box = "E" if keys.key_e else "."
+        u_box = "^" if keys.key_up else "."
+        dn_box = "v" if keys.key_down else "."
+        f_mode = flight_cmd.mode if flight_cmd else "IDLE"
+        tgt_kmh = flight_cmd.target_kmh if flight_cmd else 0.0
+        tgt_alt = flight_cmd.target_alt_m if flight_cmd else 0.0
+        rem_s = f"{flight_cmd.remaining_m:6.0f}m" if flight_cmd else "   n/a "
+        warn_s = f" !!{flight_cmd.zone_warning}" if (flight_cmd and flight_cmd.zone_warning) else ""
+        line = (
+            f"\r[{status:<7}][{veh_kind:<5}][{f_mode:<11}][{rec_tag}] "
+            f"spd={state.speed_kmh:5.1f}/{tgt_kmh:3.0f} alt={state.z:5.1f}/{tgt_alt:3.0f}m "
+            f"p={math.degrees(state.pitch_rad):+4.0f} r={math.degrees(state.roll_rad):+4.0f} "
+            f"rem={rem_s} [{w_box}{s_box}{a_box}{d_box}{q_box}{e_box}{u_box}{dn_box}] "
+            f"{tick_ms:.2f}ms{warn_s}   "
+        )
+        print(line, end="", flush=True)
+        return
+
+    b_box = "B" if keys.key_space else "."
     lane_tag = "R" if lane_mode == "right" else "C"
-    veh_tag = "BIKE" if is_bike else "CAR "
+    veh_tag = "BIKE" if veh_kind == "BIKE" else "CAR "
     cte_s = f"{track.cte_m:+5.2f}m" if track else "  n/a "
     rem_s = f"{track.remaining_m:6.1f}m" if track else "   n/a "
     car_s = f"{lead.distance_m:4.0f}m@{lead.speed_kmh:3.0f}" if lead.detected else "   ---   "
@@ -300,11 +339,12 @@ def run_live(
     """Run live autopilot loop (10 Hz ultra-light PAUSED, 60 Hz active PWM)."""
     print(f"Loading San Andreas road network from {cfg.paths_dir}...")
     graph = RoadGraph.load_from_dir(cfg.paths_dir)
+    terrain_grid = TerrainGrid.from_road_graph(graph)
     print(
         f"Loaded {len(graph.nodes)} nodes (lane={cfg.lane_mode}, "
-        f"cruise={cfg.cruise_speed_kmh:.0f}km/h, acc={cfg.traffic_avoidance}). Starting PAUSED."
+        f"cruise={cfg.cruise_speed_kmh:.0f}km/h, acc={cfg.traffic_avoidance}, air=HELI/PLANE). Starting PAUSED."
     )
-    print("Controls: [F5] Toggle Autopilot | [F6] Toggle CSV Log | [F7] Reroute | [Ctrl+C] Quit")
+    print("Controls: [F5] Toggle Autopilot | [ESC] Pause | [F6] Toggle CSV Log | [F7] Reroute | [Ctrl+C] Quit")
 
     reader = GtaMemoryReader()
     kb: KeyboardDriver = DummyKeyboard(focused=True) if dry_run else XTestKeyboard()
@@ -320,9 +360,11 @@ def run_live(
     signal.signal(signal.SIGTERM, _on_sig)
 
     active_cfg = cfg
-    active_is_bike = False
+    active_veh_kind = "CAR"
     ctrl = CenterlineController(active_cfg)
     pwm = KeyboardPulseModulator(active_cfg)
+    flight_ctrl = FlightAutopilot(cfg, terrain_grid)
+    flight_pwm = FlightPulseModulator(cfg)
 
     engaged = False
     logger: Optional[TelemetryLogger] = None
@@ -340,6 +382,7 @@ def run_live(
     last_track: Optional[TrackMetrics] = None
     last_lead = LeadVehicleInfo(detected=False)
     last_cmd = ControlCommand(0.0, 0.0, cfg.cruise_speed_kmh, False)
+    last_flight_cmd: Optional[FlightCommand] = None
     last_keys = KeyState()
 
     seen_game = find_gta_sa_pid() is not None
@@ -358,8 +401,21 @@ def run_live(
                     kb.release_all()
                     ctrl.reset()
                     pwm.reset()
+                    flight_ctrl.reset()
+                    flight_pwm.reset()
                     last_keys = KeyState()
                     last_lead = LeadVehicleInfo(detected=False)
+                    last_flight_cmd = None
+            if "Escape" in hotkeys and engaged:
+                engaged = False
+                kb.release_all()
+                ctrl.reset()
+                pwm.reset()
+                flight_ctrl.reset()
+                flight_pwm.reset()
+                last_keys = KeyState()
+                last_lead = LeadVehicleInfo(detected=False)
+                last_flight_cmd = None
             if "F6" in hotkeys:
                 if logger is None:
                     log_dir = Path(cfg.log_dir)
@@ -371,6 +427,7 @@ def run_live(
                     logger = None
             if "F7" in hotkeys:
                 tracker = None
+                flight_ctrl.reset()
 
             # Ultra-low-CPU idle wait when PAUSED (no memory reads, 10 Hz hotkey poll only)
             if not engaged:
@@ -390,12 +447,13 @@ def run_live(
                         status="PAUSED",
                         route_mode=route_mode,
                         lane_mode=active_cfg.lane_mode,
-                        is_bike=active_is_bike,
+                        veh_kind=active_veh_kind,
                         recording=(logger is not None),
                         state=VehicleState(in_vehicle=False),
                         track=None,
                         lead=LeadVehicleInfo(detected=False),
                         cmd=ControlCommand(0.0, 0.0, 0.0, False),
+                        flight_cmd=None,
                         keys=KeyState(),
                         tick_ms=work_ms,
                     )
@@ -407,12 +465,24 @@ def run_live(
 
             if tick % ctrl_period_ticks == 0:
                 last_state = reader.read_vehicle_state()
-                if last_state.in_vehicle and last_state.is_bike != active_is_bike:
-                    active_is_bike = last_state.is_bike
-                    active_cfg = _profile_cfg(cfg, active_is_bike)
-                    ctrl.cfg = active_cfg
-                    pwm = KeyboardPulseModulator(active_cfg)
-                    tracker = None
+                if last_state.in_vehicle:
+                    new_kind = _vehicle_kind(last_state)
+                    if new_kind != active_veh_kind:
+                        active_veh_kind = new_kind
+                        kb.release_all()
+                        ctrl.reset()
+                        pwm.reset()
+                        flight_ctrl.reset()
+                        flight_pwm.reset()
+                        tracker = None
+                        last_track = None
+                        last_lead = LeadVehicleInfo(detected=False)
+                        last_flight_cmd = None
+                        last_keys = KeyState()
+                        if not last_state.is_aircraft:
+                            active_cfg = _profile_cfg(cfg, last_state.is_bike)
+                            ctrl.cfg = active_cfg
+                            pwm = KeyboardPulseModulator(active_cfg)
                 if reader.pid is not None:
                     seen_game = True
                     game_missing_since = None
@@ -430,12 +500,29 @@ def run_live(
                     kb.release_all()
                     ctrl.reset()
                     pwm.reset()
+                    flight_ctrl.reset()
+                    flight_pwm.reset()
                     last_keys = KeyState()
                     last_lead = LeadVehicleInfo(detected=False)
                     last_cmd = ControlCommand(0.0, 0.0, 0.0, False)
+                    last_flight_cmd = None
                     status = "UNFOCUSED" if not focused else "ON FOOT"
-                else:
+                elif last_state.is_aircraft:
                     active_goal: Optional[Tuple[float, float]] = target
+                    if active_goal is None and wp.active:
+                        active_goal = (wp.x, wp.y)
+                    tracker = None
+                    last_track = None
+                    last_lead = LeadVehicleInfo(detected=False)
+                    last_flight_cmd = flight_ctrl.compute(
+                        last_state,
+                        active_goal,
+                        dt_tick * ctrl_period_ticks,
+                    )
+                    status = "DRY-RUN" if dry_run else "AUTO"
+                else:
+                    last_flight_cmd = None
+                    active_goal = target
                     if active_goal is None and wp.active:
                         active_goal = (wp.x, wp.y)
 
@@ -506,10 +593,25 @@ def run_live(
                         last_cmd = ControlCommand(0.0, 0.0, 0.0, False)
             else:
                 focused = True if dry_run else (kb.is_gta_focused() if cfg.require_game_focus else True)
-                can_drive = last_state.in_vehicle and focused and tracker is not None
+                has_guidance = (last_flight_cmd is not None) if last_state.is_aircraft else (tracker is not None)
+                can_drive = last_state.in_vehicle and focused and has_guidance
                 status = "DRY-RUN" if dry_run else ("AUTO" if can_drive else "HOLD")
 
-            if last_state.in_vehicle and tracker is not None and status in ("AUTO", "DRY-RUN", "REV"):
+            if (
+                last_state.in_vehicle
+                and last_state.is_aircraft
+                and last_flight_cmd is not None
+                and status in ("AUTO", "DRY-RUN")
+            ):
+                last_keys = flight_pwm.step(
+                    last_flight_cmd.u_throttle,
+                    last_flight_cmd.u_pitch,
+                    last_flight_cmd.u_roll,
+                    last_flight_cmd.u_yaw,
+                    t_start,
+                )
+                kb.apply(last_keys)
+            elif last_state.in_vehicle and (not last_state.is_aircraft) and tracker is not None and status in ("AUTO", "DRY-RUN", "REV"):
                 last_keys = pwm.step(
                     last_cmd.u_steer,
                     last_cmd.u_throttle,
@@ -549,12 +651,13 @@ def run_live(
                     status=status,
                     route_mode=route_mode,
                     lane_mode=active_cfg.lane_mode,
-                    is_bike=active_is_bike,
+                    veh_kind=active_veh_kind,
                     recording=(logger is not None),
                     state=last_state,
                     track=last_track,
                     lead=last_lead,
                     cmd=last_cmd,
+                    flight_cmd=last_flight_cmd,
                     keys=last_keys,
                     tick_ms=work_ms,
                 )
