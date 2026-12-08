@@ -1,10 +1,11 @@
-"""Slip-angle drift controller (F9 Drift Mode) for GTA San Andreas cars."""
+"""Slip-angle drift controller (F9 Drift Mode) with GTA SA drivetrain profiling."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import math
-from typing import Optional, Tuple
+from pathlib import Path
+from typing import Dict, Optional, Tuple
 
 from gta_autopilot.config import AutopilotConfig
 from gta_autopilot.controller import (
@@ -25,6 +26,93 @@ PHASE_EXIT = "EXIT"
 
 
 @dataclass(frozen=True, slots=True)
+class VehicleHandling:
+    """Decoded GTA SA handling.cfg parameters for drivetrain-aware drifting."""
+
+    name: str
+    drive_type: str = "R"  # 'F' (FWD), 'R' (RWD), '4' (AWD)
+    mass: float = 1500.0
+    traction_mult: float = 0.75
+    traction_loss: float = 0.85
+    steer_lock_deg: float = 35.0
+
+
+_DEFAULT_HANDLING = VehicleHandling(name="DEFAULT")
+
+
+def load_handling_db(paths_dir: str | Path) -> Dict[int, VehicleHandling]:
+    """Load GTA SA model_id -> VehicleHandling from vehicles.ide and handling.cfg."""
+    data_dir = Path(paths_dir).parent
+    ide_path = data_dir / "vehicles.ide"
+    cfg_path = data_dir / "handling.cfg"
+    if not ide_path.exists() or not cfg_path.exists():
+        return {}
+
+    handling_by_name: Dict[str, VehicleHandling] = {}
+    try:
+        with open(cfg_path, "r", encoding="latin-1", errors="ignore") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s[0] in (";", "#", "%", "^", "$", "!"):
+                    continue
+                cols = s.split()
+                if len(cols) < 20:
+                    continue
+                name = cols[0].upper()
+                try:
+                    mass = float(cols[1])
+                    t_mult = float(cols[9])
+                    t_loss = float(cols[10])
+                    drive = cols[15].upper()
+                    steer_lock = float(cols[19])
+                except ValueError:
+                    continue
+                if drive not in ("F", "R", "4"):
+                    drive = "R"
+                handling_by_name[name] = VehicleHandling(
+                    name=name,
+                    drive_type=drive,
+                    mass=mass,
+                    traction_mult=t_mult,
+                    traction_loss=t_loss,
+                    steer_lock_deg=steer_lock,
+                )
+    except OSError:
+        return {}
+
+    db: Dict[int, VehicleHandling] = {}
+    in_cars = False
+    try:
+        with open(ide_path, "r", encoding="latin-1", errors="ignore") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                low = s.lower()
+                if low == "cars":
+                    in_cars = True
+                    continue
+                if low == "end":
+                    in_cars = False
+                    continue
+                if not in_cars:
+                    continue
+                parts = [p.strip() for p in s.split(",")]
+                if len(parts) < 5:
+                    continue
+                try:
+                    model_id = int(parts[0])
+                except ValueError:
+                    continue
+                h_name = parts[4].upper()
+                if h_name in handling_by_name:
+                    db[model_id] = handling_by_name[h_name]
+    except OSError:
+        return {}
+    return db
+
+
+@dataclass(frozen=True, slots=True)
 class DriftTelemetry:
     """Instantaneous state of the F9 drift state machine."""
 
@@ -35,6 +123,7 @@ class DriftTelemetry:
     drift_time_s: float = 0.0
     total_drift_s: float = 0.0
     active_countersteer: bool = False
+    drive_type: str = "R"
 
 
 def signed_upcoming_curvature(
@@ -61,17 +150,18 @@ def signed_upcoming_curvature(
 
 
 class DriftController:
-    """4-phase slip-angle drift state machine layered on CenterlineController."""
+    """4-phase slip-angle drift state machine with FWD/RWD/4WD adaptation."""
 
-    def __init__(self, cfg: AutopilotConfig) -> None:
+    def __init__(
+        self,
+        cfg: AutopilotConfig,
+        handling_db: Optional[Dict[int, VehicleHandling]] = None,
+    ) -> None:
         self.cfg = cfg
-        approach_cfg = replace(
-            cfg,
-            cruise_speed_kmh=min(cfg.cruise_speed_kmh, cfg.drift_cruise_speed_kmh),
-            max_lat_accel_mps2=max(cfg.max_lat_accel_mps2, 7.4),
-            handbrake_drift_enabled=False,
+        self.handling_db: Dict[int, VehicleHandling] = (
+            handling_db if handling_db is not None else load_handling_db(cfg.paths_dir)
         )
-        self._approach_ctrl = CenterlineController(approach_cfg)
+        self._approach_ctrl = CenterlineController(self._make_approach_cfg(cfg))
         self._phase: str = PHASE_ARMED
         self._turn_dir: int = 0
         self._phase_time_s: float = 0.0
@@ -82,6 +172,15 @@ class DriftController:
         self._total_drift_s: float = 0.0
         self._drift_events: int = 0
 
+    @staticmethod
+    def _make_approach_cfg(cfg: AutopilotConfig) -> AutopilotConfig:
+        return replace(
+            cfg,
+            cruise_speed_kmh=min(cfg.cruise_speed_kmh, cfg.drift_cruise_speed_kmh),
+            max_lat_accel_mps2=max(cfg.max_lat_accel_mps2, 7.4),
+            handbrake_drift_enabled=False,
+        )
+
     @property
     def phase(self) -> str:
         return self._phase
@@ -90,14 +189,12 @@ class DriftController:
     def drift_events(self) -> int:
         return self._drift_events
 
+    def handling_for(self, model_id: int) -> VehicleHandling:
+        return self.handling_db.get(model_id, _DEFAULT_HANDLING)
+
     def update_config(self, cfg: AutopilotConfig) -> None:
         self.cfg = cfg
-        self._approach_ctrl.cfg = replace(
-            cfg,
-            cruise_speed_kmh=min(cfg.cruise_speed_kmh, cfg.drift_cruise_speed_kmh),
-            max_lat_accel_mps2=max(cfg.max_lat_accel_mps2, 7.4),
-            handbrake_drift_enabled=False,
-        )
+        self._approach_ctrl.cfg = self._make_approach_cfg(cfg)
 
     def reset(self) -> None:
         self._approach_ctrl.reset()
@@ -130,19 +227,24 @@ class DriftController:
         cfg = self.cfg
         beta = state.slip_angle_rad
         slip_deg = math.degrees(beta)
+        handling = self.handling_for(state.model_id)
+        drive_type = handling.drive_type
 
-        # Bikes / aircraft never drift: delegate cleanly
         if state.is_bike or state.is_aircraft:
             self.reset()
             cmd = self._approach_ctrl.compute(state, track, dt, slow_for_arrival=slow_for_arrival, lead=lead)
-            return cmd, DriftTelemetry(phase=PHASE_ARMED, slip_deg=slip_deg, total_drift_s=self._total_drift_s)
+            return cmd, DriftTelemetry(
+                phase=PHASE_ARMED,
+                slip_deg=slip_deg,
+                total_drift_s=self._total_drift_s,
+                drive_type=drive_type,
+            )
 
         if self._cooldown_s > 0.0:
             self._cooldown_s = max(0.0, self._cooldown_s - dt)
 
         signed_curv = signed_upcoming_curvature(tracker, track.progress_m, lookahead_m=32.0)
 
-        # Emergency traffic guard aborts any active slide immediately
         lead_close = bool(
             lead is not None
             and lead.detected
@@ -153,23 +255,49 @@ class DriftController:
             self._turn_dir = 0
             self._cooldown_s = cfg.drift_cooldown_s
             cmd = self._approach_ctrl.compute(state, track, dt, slow_for_arrival=slow_for_arrival, lead=lead)
-            return cmd, DriftTelemetry(phase=PHASE_ARMED, slip_deg=slip_deg, total_drift_s=self._total_drift_s)
+            return cmd, DriftTelemetry(
+                phase=PHASE_ARMED,
+                slip_deg=slip_deg,
+                total_drift_s=self._total_drift_s,
+                drive_type=drive_type,
+            )
 
         if self._phase == PHASE_ARMED:
             base_cmd = self._approach_ctrl.compute(
                 state, track, dt, slow_for_arrival=slow_for_arrival, lead=lead
             )
             if base_cmd.reversing:
-                return base_cmd, DriftTelemetry(phase=PHASE_ARMED, slip_deg=slip_deg, total_drift_s=self._total_drift_s)
+                return base_cmd, DriftTelemetry(
+                    phase=PHASE_ARMED,
+                    slip_deg=slip_deg,
+                    total_drift_s=self._total_drift_s,
+                    drive_type=drive_type,
+                )
 
-            # Check corner entry trigger: require actual corner turn-in angle and stable pre-entry slip
+            safe_traffic = lead is None or not lead.detected or lead.distance_m >= 24.0
+            if (
+                drive_type == "F"
+                and safe_traffic
+                and (not slow_for_arrival or track.remaining_m > 55.0)
+                and state.speed_kmh < 76.0
+                and abs(track.cte_m) < 4.5
+                and (abs(track.alpha_rad) >= 0.16 or abs(signed_curv) >= 0.014)
+            ):
+                base_cmd = ControlCommand(
+                    u_steer=base_cmd.u_steer,
+                    u_throttle=1.0,
+                    target_kmh=max(base_cmd.target_kmh, 76.0),
+                    reversing=False,
+                    handbrake=False,
+                    dodge_offset_m=base_cmd.dodge_offset_m,
+                )
+
             trigger_alpha = abs(track.alpha_rad) >= cfg.drift_trigger_alpha_rad
             trigger_curve = (
                 abs(signed_curv) >= cfg.drift_trigger_curvature
                 and abs(track.alpha_rad) >= 0.14
                 and (signed_curv * track.alpha_rad) > 0.0
             )
-            safe_traffic = lead is None or not lead.detected or lead.distance_m >= 22.0
             can_initiate = (
                 self._cooldown_s <= 0.0
                 and safe_traffic
@@ -186,7 +314,12 @@ class DriftController:
                 self._low_slip_s = 0.0
                 self._drift_events += 1
             else:
-                return base_cmd, DriftTelemetry(phase=PHASE_ARMED, slip_deg=slip_deg, total_drift_s=self._total_drift_s)
+                return base_cmd, DriftTelemetry(
+                    phase=PHASE_ARMED,
+                    slip_deg=slip_deg,
+                    total_drift_s=self._total_drift_s,
+                    drive_type=drive_type,
+                )
 
         if self._phase == PHASE_INITIATE:
             self._phase_time_s += dt
@@ -194,27 +327,44 @@ class DriftController:
             inward_slip = -turn_dir * beta
             inward_yaw = turn_dir * state.yaw_rate
 
+            if drive_type == "F":
+                kick_dur = 0.36
+            elif handling.traction_mult <= 0.70:
+                kick_dur = 0.24
+            else:
+                kick_dur = 0.28
+
             if inward_slip >= cfg.drift_init_slip_rad or inward_yaw >= 0.90:
                 self._phase = PHASE_SUSTAIN
                 self._phase_time_s = 0.0
                 self._low_slip_s = 0.0
                 self._feather_rem_s = 0.0
-                self._feather_cd_s = 0.45
+                self._feather_cd_s = 0.35 if drive_type == "F" else 0.45
             elif inward_slip < -0.22 or self._phase_time_s >= cfg.drift_init_max_s or state.speed_kmh < 25.0:
                 self._phase = PHASE_ARMED
                 self._turn_dir = 0
                 self._cooldown_s = cfg.drift_cooldown_s
                 cmd = self._approach_ctrl.compute(state, track, dt, slow_for_arrival=slow_for_arrival, lead=lead)
-                return cmd, DriftTelemetry(phase=PHASE_ARMED, slip_deg=slip_deg, total_drift_s=self._total_drift_s)
+                return cmd, DriftTelemetry(
+                    phase=PHASE_ARMED,
+                    slip_deg=slip_deg,
+                    total_drift_s=self._total_drift_s,
+                    drive_type=drive_type,
+                )
             else:
-                # Crisp handbrake kick (<=0.28s) + turn-in, then power-over
-                hb_kick = self._phase_time_s < 0.28
-                u_steer = turn_dir * 0.96
-                u_throttle = 0.0 if self._phase_time_s < 0.14 else 0.75
+                hb_kick = self._phase_time_s < kick_dur
+                if drive_type == "F":
+                    # FWD telemetry: keep throttle pinned (W+Space) so speed does not die
+                    init_throttle = 1.0
+                    init_steer = float(turn_dir)
+                else:
+                    # RWD: brief weight transfer then power-over
+                    init_throttle = 0.0 if self._phase_time_s < 0.14 else 0.75
+                    init_steer = turn_dir * 0.96
                 return (
                     ControlCommand(
-                        u_steer=u_steer,
-                        u_throttle=u_throttle,
+                        u_steer=init_steer,
+                        u_throttle=init_throttle,
                         target_kmh=cfg.drift_cruise_speed_kmh,
                         reversing=False,
                         handbrake=hb_kick,
@@ -227,6 +377,7 @@ class DriftController:
                         drift_time_s=self._phase_time_s,
                         total_drift_s=self._total_drift_s,
                         active_countersteer=False,
+                        drive_type=drive_type,
                     ),
                 )
 
@@ -237,11 +388,11 @@ class DriftController:
             inward_slip = -turn_dir * beta
             inward_yaw = turn_dir * state.yaw_rate
 
-            # Check S-curve transition (opposite sharp corner ahead once current slide unwinds)
+            # Check S-curve transition
             if (
                 self._phase_time_s > 0.45
                 and track.alpha_rad * turn_dir < -cfg.drift_trigger_alpha_rad * 1.15
-                and inward_slip < 0.20
+                and inward_slip < (0.22 if drive_type == "F" else 0.20)
             ):
                 self._turn_dir = -turn_dir
                 self._phase = PHASE_INITIATE
@@ -249,8 +400,8 @@ class DriftController:
                 self._drift_events += 1
                 return (
                     ControlCommand(
-                        u_steer=self._turn_dir * 0.95,
-                        u_throttle=0.25,
+                        u_steer=float(self._turn_dir) if drive_type == "F" else (self._turn_dir * 0.95),
+                        u_throttle=1.0 if drive_type == "F" else 0.25,
                         target_kmh=cfg.drift_cruise_speed_kmh,
                         reversing=False,
                         handbrake=True,
@@ -263,6 +414,7 @@ class DriftController:
                         drift_time_s=0.0,
                         total_drift_s=self._total_drift_s,
                         active_countersteer=False,
+                        drive_type=drive_type,
                     ),
                 )
 
@@ -277,30 +429,31 @@ class DriftController:
                 and abs(signed_curv) < 0.011
             )
             wide_off_road = abs(track.cte_m) > 7.0 and (turn_dir * track.cte_m) < -2.5
-            if corner_done or wide_off_road or state.speed_kmh < 22.0 or self._low_slip_s > 0.38:
+            low_slip_limit = 0.42 if drive_type == "F" else 0.38
+            if corner_done or wide_off_road or state.speed_kmh < 22.0 or self._low_slip_s > low_slip_limit:
                 self._enter_exit()
             else:
-                # Target slip angle from corner sharpness
                 curve_mag = max(abs(signed_curv), abs(track.alpha_rad) / 26.0)
-                beta_mag = clamp(
-                    cfg.drift_min_slip_rad + (curve_mag - 0.015) * 3.8,
-                    cfg.drift_min_slip_rad,
-                    cfg.drift_max_slip_rad,
-                )
+                min_slip = max(cfg.drift_min_slip_rad, 0.36) if drive_type == "F" else cfg.drift_min_slip_rad
+                max_slip = max(cfg.drift_max_slip_rad, 0.66) if drive_type == "F" else cfg.drift_max_slip_rad
+                beta_mag = clamp(min_slip + (curve_mag - 0.015) * 3.8, min_slip, max_slip)
+
                 cte_signed = turn_dir * track.cte_m
                 beta_des = -turn_dir * beta_mag
                 yaw_des = turn_dir * clamp(
                     state.speed_mps * max(abs(signed_curv), 0.028),
                     0.45,
-                    1.32,
+                    1.38 if drive_type == "F" else 1.32,
                 )
 
-                # Spin-out protection: full opposite lock + zero throttle
                 if self._feather_cd_s > 0.0:
                     self._feather_cd_s = max(0.0, self._feather_cd_s - dt)
 
                 handbrake = False
-                if abs(beta) >= cfg.drift_spinout_slip_rad or inward_yaw > 2.20:
+                spin_slip = 0.92 if drive_type == "F" else cfg.drift_spinout_slip_rad
+                spin_yaw = 2.45 if drive_type == "F" else 2.20
+
+                if abs(beta) >= spin_slip or inward_yaw > spin_yaw:
                     self._feather_rem_s = 0.0
                     u_steer = float(-turn_dir)
                     u_throttle = 0.0
@@ -308,13 +461,30 @@ class DriftController:
                 elif self._feather_rem_s > 0.0:
                     self._feather_rem_s = max(0.0, self._feather_rem_s - dt)
                     if self._feather_rem_s == 0.0:
-                        self._feather_cd_s = 0.50
+                        self._feather_cd_s = 0.40 if drive_type == "F" else 0.50
                     handbrake = True
-                    u_steer = turn_dir * 0.70
-                    u_throttle = 0.0
+                    u_steer = turn_dir * (0.90 if drive_type == "F" else 0.75)
+                    u_throttle = 1.0 if drive_type == "F" else 0.0
                     countersteer = False
                 elif (
-                    self._feather_cd_s <= 0.0
+                    drive_type == "F"
+                    and self._feather_cd_s <= 0.0
+                    and abs(track.alpha_rad) > 0.22
+                    and abs(track.cte_m) < 3.5
+                    and state.speed_kmh > 42.0
+                    and inward_slip < 0.16
+                    and inward_yaw < 0.85
+                    and cte_signed > -2.0
+                ):
+                    # FWD cars re-grip under W: short W+Space kick keeps tail out
+                    self._feather_rem_s = 0.18
+                    handbrake = True
+                    u_steer = turn_dir * 0.90
+                    u_throttle = 1.0
+                    countersteer = False
+                elif (
+                    drive_type != "F"
+                    and self._feather_cd_s <= 0.0
                     and abs(track.alpha_rad) > 0.28
                     and abs(track.cte_m) < 2.2
                     and state.speed_kmh > 42.0
@@ -322,7 +492,6 @@ class DriftController:
                     and inward_yaw < 0.75
                     and cte_signed > -1.2
                 ):
-                    # Mid-drift handbrake feather pulse if a stock car grips up mid-hairpin
                     self._feather_rem_s = 0.12
                     handbrake = True
                     u_steer = turn_dir * 0.75
@@ -338,15 +507,21 @@ class DriftController:
                     )
                     countersteer = (u_steer * turn_dir) < -0.08
 
-                    # Control drift radius via throttle: lift if running wide to outside edge
-                    if cte_signed < -2.2 or state.speed_kmh > 72.0:
-                        u_throttle = 0.0
-                    elif inward_slip < beta_mag - 0.05 and state.speed_kmh < min(cfg.drift_entry_max_kmh, 68.0):
-                        u_throttle = 1.0
-                    elif inward_slip > beta_mag + 0.12:
-                        u_throttle = 0.0
+                    if drive_type == "F":
+                        # FWD slides require near-continuous full throttle (95.8% W in user telemetry)
+                        if cte_signed < -3.0 or state.speed_kmh > 95.0:
+                            u_throttle = 0.0
+                        else:
+                            u_throttle = 1.0
                     else:
-                        u_throttle = clamp(0.58 + 0.020 * (60.0 - state.speed_kmh), 0.20, 0.85)
+                        if cte_signed < -2.2 or state.speed_kmh > 72.0:
+                            u_throttle = 0.0
+                        elif inward_slip < beta_mag - 0.05 and state.speed_kmh < 68.0:
+                            u_throttle = 1.0
+                        elif inward_slip > beta_mag + 0.12:
+                            u_throttle = 0.0
+                        else:
+                            u_throttle = clamp(0.58 + 0.020 * (60.0 - state.speed_kmh), 0.20, 0.85)
 
                 return (
                     ControlCommand(
@@ -364,6 +539,7 @@ class DriftController:
                         drift_time_s=self._phase_time_s,
                         total_drift_s=self._total_drift_s,
                         active_countersteer=countersteer,
+                        drive_type=drive_type,
                     ),
                 )
 
@@ -374,13 +550,19 @@ class DriftController:
             self._phase = PHASE_ARMED
             self._turn_dir = 0
             self._cooldown_s = cfg.drift_cooldown_s
-            return base_cmd, DriftTelemetry(phase=PHASE_ARMED, slip_deg=slip_deg, total_drift_s=self._total_drift_s)
+            return base_cmd, DriftTelemetry(
+                phase=PHASE_ARMED,
+                slip_deg=slip_deg,
+                total_drift_s=self._total_drift_s,
+                drive_type=drive_type,
+            )
 
         unwind_steer = clamp(base_cmd.u_steer + 1.15 * beta - 0.18 * state.yaw_rate, -1.0, 1.0)
+        exit_thr = max(base_cmd.u_throttle, 0.55 if drive_type == "F" else 0.35) if abs(beta) < (0.25 if drive_type == "F" else 0.22) else 0.0
         return (
             ControlCommand(
                 u_steer=unwind_steer,
-                u_throttle=max(base_cmd.u_throttle, 0.35) if abs(beta) < 0.22 else 0.0,
+                u_throttle=exit_thr,
                 target_kmh=base_cmd.target_kmh,
                 reversing=base_cmd.reversing,
                 handbrake=False,
@@ -393,5 +575,6 @@ class DriftController:
                 drift_time_s=self._phase_time_s,
                 total_drift_s=self._total_drift_s,
                 active_countersteer=(unwind_steer * self._turn_dir < -0.08),
+                drive_type=drive_type,
             ),
         )

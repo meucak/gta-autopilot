@@ -364,7 +364,8 @@ def _render_hud(
     if drift_enabled and veh_kind == "CAR":
         d_phase = drift_telem.phase if drift_telem else "ARMED"
         d_slip = drift_telem.slip_deg if drift_telem else 0.0
-        drift_tag = f"[DRFT:{d_phase[:5]:<5} {d_slip:+4.0f}d]"
+        d_drv = drift_telem.drive_type if drift_telem else "R"
+        drift_tag = f"[DRFT:{d_phase[:5]:<5} {d_slip:+4.0f}d {d_drv}]"
     else:
         drift_tag = ""
     line = (
@@ -420,7 +421,8 @@ def run_live(
             active_cfg,
             pwm_steer_period_ms=active_cfg.drift_pwm_steer_period_ms,
             pwm_steer_min_pulse_ms=active_cfg.drift_pwm_steer_min_pulse_ms,
-            pwm_steer_deadzone=0.07,
+            pwm_steer_deadzone=0.08,
+            pwm_steer_full_hold=0.55,
         )
     )
     flight_ctrl = FlightAutopilot(cfg, terrain_grid)

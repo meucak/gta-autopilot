@@ -13,6 +13,7 @@ from gta_autopilot.drift import (
     PHASE_INITIATE,
     PHASE_SUSTAIN,
     DriftController,
+    load_handling_db,
     signed_upcoming_curvature,
 )
 from gta_autopilot.drift_sim import run_drift_sim
@@ -182,3 +183,43 @@ def test_closed_loop_drift_sim_on_vinewood_hills_curvy_route() -> None:
     assert res.spinouts == 0
     assert res.rms_cte_m < 7.0
     assert res.max_cte_m < 20.0
+
+
+def test_handling_db_detects_fwd_rwd_awd_and_fwd_w_space_overlap() -> None:
+    cfg = AutopilotConfig()
+    db = load_handling_db(cfg.paths_dir)
+    assert db[420].drive_type == "F"   # TAXI (FWD)
+    assert db[438].drive_type == "R"   # CABBIE (RWD)
+    assert db[562].drive_type == "R"   # ELEGY (RWD)
+    assert db[560].drive_type == "4"   # SULTAN (AWD)
+
+    poly = [
+        (0.0, 0.0, 10.0),
+        (0.0, 40.0, 10.0),
+        (0.0, 70.0, 10.0),
+        (-25.0, 95.0, 10.0),
+        (-70.0, 105.0, 10.0),
+    ]
+    tracker = RouteTracker(poly)
+    ctrl = DriftController(cfg, handling_db=db)
+    st_taxi = VehicleState(
+        in_vehicle=True,
+        x=0.0,
+        y=62.0,
+        z=10.0,
+        fx=0.0,
+        fy=1.0,
+        heading=math.pi / 2.0,
+        speed_mps=18.5,
+        speed_kmh=66.6,
+        forward_speed_mps=18.5,
+        vx_mps=0.0,
+        vy_mps=18.5,
+        model_id=420,
+    )
+    track = tracker.update(st_taxi, cfg)
+    cmd, telem = ctrl.compute(st_taxi, track, tracker, dt_s=1.0 / 30.0)
+    assert telem.phase == PHASE_INITIATE
+    assert telem.drive_type == "F"
+    assert cmd.handbrake is True
+    assert cmd.u_throttle == pytest.approx(1.0)
