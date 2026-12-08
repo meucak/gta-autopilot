@@ -523,18 +523,22 @@ def test_plane_parallel_road_strip_finder_and_road_landing() -> None:
     assert strip_sf.is_road is True
     assert strip_sf.length_m >= 150.0
 
-    # Run closed-loop 3D airplane landing onto the synthesized Blueberry road strip!
+    # Run closed-loop 3D airplane F6 Auto-Land onto the synthesized Blueberry road strip!
     grid = TerrainGrid.from_road_graph(graph)
     ctrl = FlightAutopilot(cfg, grid, road_graph=graph)
     cx, cy = strip_bb.center_xy
     _tx, _ty, ux, uy, rwy_hdg = strip_bb.axis(1)
-    start_x = cx - 1500.0 * ux + 120.0 * (-uy)
-    start_y = cy - 1500.0 * uy + 120.0 * ux
+    start_x = cx - 950.0 * ux + 90.0 * (-uy)
+    start_y = cy - 950.0 * uy + 90.0 * ux
+    ctrl.toggle_landing(
+        VehicleState(in_vehicle=True, x=start_x, y=start_y, z=strip_bb.ground_z + 130.0, vehicle_subclass=4),
+        (150.0, -150.0),
+    )
     res = _run_plane_closed_loop_sim(
         ctrl,
         x=start_x,
         y=start_y,
-        z=strip_bb.ground_z + 150.0,
+        z=strip_bb.ground_z + 130.0,
         hdg=rwy_hdg + 0.15,
         speed=52.0,
         gear=1.0,
@@ -604,3 +608,31 @@ def test_plane_runway_takeoff_aligns_along_runway_centerline() -> None:
     assert "TAKEOFF:ROT" in modes
     assert res["z"] > 35.0
     assert abs(res["y"] - (-2494.0)) < 20.0
+
+
+def test_plane_sf_airport_approach_never_deadlocks_on_chiliad() -> None:
+    cfg = AutopilotConfig()
+    grid = TerrainGrid.from_points(
+        [(x, y, 14.0) for x in range(-2800, -800, 300) for y in range(-1000, 1200, 300)]
+        + [(-2320.0, -1620.0, 500.0)],
+        cell_size_m=300.0,
+    )
+    ctrl = FlightAutopilot(cfg, grid)
+    sf_rwy = AIRPORT_RUNWAYS[3]
+
+    # Exact teach_20261208_180145 start state near SF heading SW toward Easter Bay airport waypoint
+    res = _run_plane_closed_loop_sim(
+        ctrl,
+        x=-2022.0,
+        y=829.0,
+        z=327.0,
+        hdg=math.radians(-118.0),
+        speed=58.0,
+        gear=1.0,
+        goal=(-1380.0, 50.0),
+        ground_z=sf_rwy.ground_z,
+        max_s=150.0,
+    )
+    assert res["cmd"] is not None and res["cmd"].landed is True
+    assert res["cmd"].strip_name == "SF_EASTER_BAY"
+    assert sf_rwy.distance_to_point(res["x"], res["y"]) < 40.0

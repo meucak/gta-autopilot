@@ -697,7 +697,7 @@ class FlightAutopilot:
         return self.terrain_grid.max_elevation_near(x, y, radius_cells=0)
 
     def _detect_takeoff_runway(self, state: VehicleState) -> Tuple[Optional[LandingStrip], int]:
-        """Return (runway, direction) when parked on/near an airport runway."""
+        """Return (strip, direction) for an airport runway within 85m, or road within 25m."""
         best_rwy: Optional[LandingStrip] = None
         best_d = 85.0
         for rwy in AIRPORT_RUNWAYS:
@@ -705,20 +705,33 @@ class FlightAutopilot:
             if d <= best_d:
                 best_d = d
                 best_rwy = rwy
-        if best_rwy is None:
-            return None, 1
 
-        along_ab, _ = best_rwy.project(state.x, state.y, 1)
-        rem_ab = best_rwy.length_m - along_ab
-        rem_ba = along_ab
-        if rem_ab >= 160.0 and rem_ba < 160.0:
-            return best_rwy, 1
-        if rem_ba >= 160.0 and rem_ab < 160.0:
-            return best_rwy, -1
+        if best_rwy is not None:
+            along_ab, _ = best_rwy.project(state.x, state.y, 1)
+            rem_ab = best_rwy.length_m - along_ab
+            rem_ba = along_ab
+            if rem_ab >= 160.0 and rem_ba < 160.0:
+                return best_rwy, 1
+            if rem_ba >= 160.0 and rem_ab < 160.0:
+                return best_rwy, -1
+            err_ab = abs(wrap_angle(best_rwy.axis(1)[4] - state.heading))
+            err_ba = abs(wrap_angle(best_rwy.axis(-1)[4] - state.heading))
+            return best_rwy, (1 if err_ab <= err_ba else -1)
 
-        err_ab = abs(wrap_angle(best_rwy.axis(1)[4] - state.heading))
-        err_ba = abs(wrap_angle(best_rwy.axis(-1)[4] - state.heading))
-        return best_rwy, (1 if err_ab <= err_ba else -1)
+        if self.road_graph is not None:
+            road_strip = find_road_landing_strip(
+                self.road_graph,
+                state.x,
+                state.y,
+                search_radius_m=80.0,
+                min_length_m=90.0,
+            )
+            if road_strip is not None and road_strip.distance_to_point(state.x, state.y) <= 25.0:
+                err_ab = abs(wrap_angle(road_strip.axis(1)[4] - state.heading))
+                err_ba = abs(wrap_angle(road_strip.axis(-1)[4] - state.heading))
+                return road_strip, (1 if err_ab <= err_ba else -1)
+
+        return None, 1
 
     def _choose_strip_direction(self, state: VehicleState, strip: LandingStrip) -> int:
         best_dir = 1 if strip.allow_dir_ab else -1
@@ -1170,7 +1183,7 @@ class FlightAutopilot:
             or (
                 self.cfg.aircraft_auto_land_at_waypoint
                 and base_mode == "WAYPOINT"
-                and remaining_m < 1800.0
+                and remaining_m < 1400.0
                 and self._land_phase == ""
             )
         )
@@ -1180,7 +1193,17 @@ class FlightAutopilot:
                 if (self._land_requested and self._land_target_xy is not None)
                 else (goal_xy if goal_xy is not None else (state.x, state.y))
             )
-            strip = select_plane_landing_strip(self.road_graph, tx, ty, self.cfg)
+            if self._land_requested:
+                strip = select_plane_landing_strip(self.road_graph, tx, ty, self.cfg)
+            else:
+                # Waypoint auto-land triggers ONLY when waypoint is near an airport runway.
+                strip = None
+                best_rd = self.cfg.plane_runway_search_radius_m
+                for rwy in AIRPORT_RUNWAYS:
+                    d_r = rwy.distance_to_point(tx, ty)
+                    if d_r <= best_rd:
+                        best_rd = d_r
+                        strip = rwy
             if strip is not None:
                 self._active_strip = strip
                 self._approach_dir = self._choose_strip_direction(state, strip)
@@ -1300,28 +1323,36 @@ class FlightAutopilot:
                     )
 
             if self._land_phase == "PLANE_INTERCEPT":
-                iaf_x = tx - 950.0 * ux
-                iaf_y = ty - 950.0 * uy
+                iaf_x = tx - 650.0 * ux
+                iaf_y = ty - 650.0 * uy
                 dist_iaf = math.hypot(iaf_x - state.x, iaf_y - state.y)
                 gear_toggle = self._step_gear(state, want_down=False, dt_s=dt_s)
                 if (
-                    -1150.0 <= along_m <= -250.0
-                    and abs(xte_m) < 120.0
-                    and abs(wrap_angle(rwy_hdg - state.heading)) < 0.55
-                    and state.z <= ground_z + 175.0
+                    -950.0 <= along_m <= -220.0
+                    and abs(xte_m) < 130.0
+                    and abs(wrap_angle(rwy_hdg - state.heading)) < 0.60
                 ):
                     self._land_phase = "PLANE_FINAL"
                 else:
-                    # Textbook teardrop / extended-centerline intercept (prevents orbiting a single IAF point).
-                    if along_m > -950.0 or (abs(xte_m) > 260.0 and abs(wrap_angle(rwy_hdg - state.heading)) > 1.35):
+                    # Compact base/centerline standard approach intercept without Chiliad-scale excursions.
+                    if along_m > -550.0 or (abs(xte_m) > 260.0 and abs(wrap_angle(rwy_hdg - state.heading)) > 1.35):
                         lat_side = 1.0 if xte_m >= 0.0 else -1.0
-                        raw_ax = tx - 1350.0 * ux + lat_side * 360.0 * (-uy)
-                        raw_ay = ty - 1350.0 * uy + lat_side * 360.0 * ux
+                        raw_ax = tx - 750.0 * ux + lat_side * 240.0 * (-uy)
+                        raw_ay = ty - 750.0 * uy + lat_side * 240.0 * ux
                     else:
-                        lead_m = clamp(abs(xte_m) * 1.45, 240.0, 520.0)
-                        aim_along = min(-200.0, along_m + lead_m)
+                        lead_m = clamp(abs(xte_m) * 1.4, 200.0, 420.0)
+                        aim_along = min(-180.0, along_m + lead_m)
                         raw_ax = tx + aim_along * ux
                         raw_ay = ty + aim_along * uy
+                    for obs in OBSTACLE_ZONES:
+                        if obs.top_z_m > 180.0:
+                            odx = raw_ax - obs.cx
+                            ody = raw_ay - obs.cy
+                            od = math.hypot(odx, ody)
+                            safe_o = obs.radius_m + 120.0
+                            if 1e-3 < od < safe_o:
+                                raw_ax = obs.cx + safe_o * (odx / od)
+                                raw_ay = obs.cy + safe_o * (ody / od)
                     tgt_x, tgt_y, _det, side, zw = resolve_restricted_target(
                         state.x,
                         state.y,
@@ -1336,32 +1367,21 @@ class FlightAutopilot:
                         state, des_hdg, self.cfg.aircraft_obstacle_clearance_m
                     )
                     hdg_err = wrap_angle(des_hdg - state.heading)
-                    iaf_safe = compute_safe_altitude(
-                        x=state.x,
-                        y=state.y,
-                        heading=state.heading,
-                        speed_mps=horiz_speed,
-                        min_alt_m=ground_z + 100.0,
-                        terrain_clearance_m=45.0,
-                        obstacle_clearance_m=self.cfg.aircraft_obstacle_clearance_m,
-                        terrain_grid=self.terrain_grid,
-                        is_plane=True,
-                    )
-                    app_alt = max(ground_z + 100.0, iaf_safe)
+                    app_alt = max(ground_z + 85.0, self._ground_z_near(state.x, state.y) + 45.0)
                     alt_err_i = app_alt - state.z
-                    target_vz = clamp(0.28 * alt_err_i, -9.0, 10.0)
-                    pitch_ff = math.asin(clamp(target_vz / max(horiz_speed, 28.0), -0.32, 0.32))
+                    target_vz = clamp(0.32 * alt_err_i, -11.0, 9.0)
+                    pitch_ff = math.asin(clamp(target_vz / max(horiz_speed, 28.0), -0.34, 0.30))
                     target_pitch = clamp(
                         pitch_ff + 0.015 * (target_vz - state.vz_mps) + 0.08 * abs(state.roll_rad),
-                        -0.25,
-                        0.25,
+                        -0.28,
+                        0.24,
                     )
                     u_pitch = clamp(3.2 * (target_pitch - state.pitch_rad) - 0.65 * state.pitch_rate, -1.0, 1.0)
                     target_roll = clamp(-1.10 * hdg_err, -0.55, 0.55)
                     u_roll = clamp(3.0 * (target_roll - state.roll_rad) - 0.65 * state.roll_rate, -1.0, 1.0)
                     u_yaw = clamp(0.65 * hdg_err - 0.30 * state.yaw_rate, -0.75, 0.75)
                     des_spd = max(v_app + 4.0, 42.0)
-                    u_throttle = 1.0 if alt_err_i > 15.0 else clamp(0.55 + 0.055 * (des_spd - horiz_speed), 0.25, 1.0)
+                    u_throttle = 1.0 if alt_err_i > 15.0 else clamp(0.55 + 0.055 * (des_spd - horiz_speed), -0.45, 1.0)
                     return FlightCommand(
                         u_throttle=u_throttle,
                         u_pitch=u_pitch,
@@ -1422,18 +1442,18 @@ class FlightAutopilot:
                 hdg_err = wrap_angle(des_hdg - state.heading)
                 dist_td = max(0.0, 20.0 - along_m)
                 gs_alt = ground_z + clamp(dist_td * 0.105, 3.0, 125.0)
-                target_vz = clamp(0.38 * (gs_alt - state.z), -9.5, 4.5)
-                pitch_ff = math.asin(clamp(target_vz / max(horiz_speed, 28.0), -0.32, 0.32))
+                target_vz = clamp(0.42 * (gs_alt - state.z), -12.0, 4.5)
+                pitch_ff = math.asin(clamp(target_vz / max(horiz_speed, 28.0), -0.35, 0.32))
                 target_pitch = clamp(
                     pitch_ff + 0.015 * (target_vz - state.vz_mps) + 0.06 * abs(state.roll_rad),
-                    -0.25,
+                    -0.28,
                     0.22,
                 )
                 u_pitch = clamp(3.2 * (target_pitch - state.pitch_rad) - 0.65 * state.pitch_rate, -1.0, 1.0)
                 target_roll = clamp(-1.05 * hdg_err, -0.35, 0.35)
                 u_roll = clamp(3.0 * (target_roll - state.roll_rad) - 0.65 * state.roll_rate, -1.0, 1.0)
                 u_yaw = clamp(0.85 * hdg_err - 0.30 * state.yaw_rate, -0.75, 0.75)
-                u_throttle = clamp(0.45 + 0.065 * (v_app - horiz_speed), -0.45, 1.0)
+                u_throttle = clamp(0.45 + 0.065 * (v_app - horiz_speed), -0.65, 1.0)
                 return FlightCommand(
                     u_throttle=u_throttle,
                     u_pitch=u_pitch,
