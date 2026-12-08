@@ -489,6 +489,8 @@ def run_live(
                 drift_ctrl.reset()
                 drift_pwm.reset()
                 last_drift_telem = None
+                if drift_enabled and not engaged:
+                    engaged = True
             if "F6" in hotkeys:
                 if logger is None:
                     log_dir = Path(cfg.log_dir)

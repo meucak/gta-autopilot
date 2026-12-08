@@ -77,6 +77,8 @@ class DriftController:
         self._phase_time_s: float = 0.0
         self._low_slip_s: float = 0.0
         self._cooldown_s: float = 0.0
+        self._feather_rem_s: float = 0.0
+        self._feather_cd_s: float = 0.0
         self._total_drift_s: float = 0.0
         self._drift_events: int = 0
 
@@ -104,11 +106,15 @@ class DriftController:
         self._phase_time_s = 0.0
         self._low_slip_s = 0.0
         self._cooldown_s = 0.0
+        self._feather_rem_s = 0.0
+        self._feather_cd_s = 0.0
 
     def _enter_exit(self) -> None:
         self._phase = PHASE_EXIT
         self._phase_time_s = 0.0
         self._low_slip_s = 0.0
+        self._feather_rem_s = 0.0
+        self._feather_cd_s = 0.0
 
     def compute(
         self,
@@ -192,7 +198,9 @@ class DriftController:
                 self._phase = PHASE_SUSTAIN
                 self._phase_time_s = 0.0
                 self._low_slip_s = 0.0
-            elif inward_slip < -0.22 or self._phase_time_s >= cfg.drift_init_max_s or state.speed_kmh < 28.0:
+                self._feather_rem_s = 0.0
+                self._feather_cd_s = 0.45
+            elif inward_slip < -0.22 or self._phase_time_s >= cfg.drift_init_max_s or state.speed_kmh < 25.0:
                 self._phase = PHASE_ARMED
                 self._turn_dir = 0
                 self._cooldown_s = cfg.drift_cooldown_s
@@ -288,10 +296,38 @@ class DriftController:
                 )
 
                 # Spin-out protection: full opposite lock + zero throttle
+                if self._feather_cd_s > 0.0:
+                    self._feather_cd_s = max(0.0, self._feather_cd_s - dt)
+
+                handbrake = False
                 if abs(beta) >= cfg.drift_spinout_slip_rad or inward_yaw > 2.20:
+                    self._feather_rem_s = 0.0
                     u_steer = float(-turn_dir)
                     u_throttle = 0.0
                     countersteer = True
+                elif self._feather_rem_s > 0.0:
+                    self._feather_rem_s = max(0.0, self._feather_rem_s - dt)
+                    if self._feather_rem_s == 0.0:
+                        self._feather_cd_s = 0.50
+                    handbrake = True
+                    u_steer = turn_dir * 0.70
+                    u_throttle = 0.0
+                    countersteer = False
+                elif (
+                    self._feather_cd_s <= 0.0
+                    and abs(track.alpha_rad) > 0.28
+                    and abs(track.cte_m) < 2.2
+                    and state.speed_kmh > 42.0
+                    and inward_slip < 0.08
+                    and inward_yaw < 0.75
+                    and cte_signed > -1.2
+                ):
+                    # Mid-drift handbrake feather pulse if a stock car grips up mid-hairpin
+                    self._feather_rem_s = 0.12
+                    handbrake = True
+                    u_steer = turn_dir * 0.75
+                    u_throttle = 0.0
+                    countersteer = False
                 else:
                     u_steer = clamp(
                         cfg.drift_k_slip * (beta - beta_des)
@@ -318,7 +354,7 @@ class DriftController:
                         u_throttle=u_throttle,
                         target_kmh=cfg.drift_cruise_speed_kmh,
                         reversing=False,
-                        handbrake=False,
+                        handbrake=handbrake,
                     ),
                     DriftTelemetry(
                         phase=PHASE_SUSTAIN,
