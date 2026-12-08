@@ -95,6 +95,21 @@ class VehicleState:
         """True for helicopters or airplanes."""
         return self.is_heli or self.is_plane
 
+    @property
+    def lateral_speed_mps(self) -> float:
+        """Body-frame lateral velocity (+left, -right) in m/s."""
+        f_norm = math.hypot(self.fx, self.fy)
+        if f_norm <= 1e-6:
+            return 0.0
+        return (-self.vx_mps * self.fy + self.vy_mps * self.fx) / f_norm
+
+    @property
+    def slip_angle_rad(self) -> float:
+        """Body-frame slip angle atan2(v_left, v_fwd) in radians (-left drift, +right drift)."""
+        if self.forward_speed_mps <= 3.0:
+            return 0.0
+        return math.atan2(self.lateral_speed_mps, self.forward_speed_mps)
+
 
 @dataclass(frozen=True, slots=True)
 class MapWaypoint:

@@ -10,7 +10,7 @@ from Xlib.ext import xtest
 from gta_autopilot.pwm import KeyState
 
 DRIVE_KEYS = ("w", "a", "s", "d", "space", "q", "e", "Up", "Down")
-HOTKEYS = ("F5", "F6", "F7", "Escape")
+HOTKEYS = ("F5", "F6", "F7", "F9", "Escape")
 
 
 class KeyboardDriver(Protocol):

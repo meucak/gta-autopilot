@@ -35,12 +35,15 @@ Launch GTA San Andreas, enter a vehicle, and run:
 The autopilot starts in **PAUSED** mode:
 - **`F5`**: Toggle autopilot ON / OFF
 - **`ESC`**: Immediately pause autopilot and release all keys
+- **`F9`**: Toggle **Drift Mode** ON / OFF (slip-angle countersteer + handbrake initiation)
 - **`F6`**: Start / stop CSV telemetry logging (`logs/`)
 - **`F7`**: Force route recalculation
 - **`Ctrl+C`**: Exit safely (releases all keys)
 
 Optional flags:
 - `--dry-run`: Run live memory + routing + PWM logic without injecting keyboard events.
+- `--drift`: Start with F9 Drift Mode armed.
+- `--simulate-drift`: Run closed-loop RWD drift simulator on a curvy San Andreas route.
 - `--target X,Y`: Drive to a specific world coordinate instead of the ESC map waypoint.
 - `--exit-with-game`: Exit cleanly once `gta_sa.exe` closes.
 - `--config PATH`: Use a custom JSON config file (default: `config.json`).

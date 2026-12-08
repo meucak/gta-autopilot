@@ -24,6 +24,8 @@ from gta_autopilot.controller import (
 )
 from gta_autopilot.keyboard import DummyKeyboard, KeyboardDriver, XTestKeyboard
 from gta_autopilot.memory import GtaMemoryReader, MapWaypoint, VehicleState, find_gta_sa_pid
+from gta_autopilot.drift import PHASE_INITIATE, PHASE_SUSTAIN, DriftController, DriftTelemetry
+from gta_autopilot.drift_sim import run_drift_sim
 from gta_autopilot.flight import FlightAutopilot, FlightCommand, TerrainGrid
 from gta_autopilot.pwm import FlightPulseModulator, KeyState, KeyboardPulseModulator
 from gta_autopilot.road_graph import NodeKey, RoadGraph
@@ -263,6 +265,43 @@ def _profile_cfg(base_cfg: AutopilotConfig, is_bike: bool) -> AutopilotConfig:
     )
 
 
+def run_simulate_drift(cfg: AutopilotConfig, target: Optional[Tuple[float, float]]) -> int:
+    """Run closed-loop RWD drift physics simulator on a curvy San Andreas route."""
+    graph = RoadGraph.load_from_dir(cfg.paths_dir)
+    start_key = graph.nearest_node(1415.0, -780.0, z=85.0)
+    gx, gy = target if target is not None else (866.0, -772.0)
+    goal_key = graph.nearest_node(gx, gy, z=None)
+    keys = graph.astar_route(
+        start_key,
+        goal_key,
+        avoid_freeways=cfg.avoid_freeways,
+        freeway_penalty=cfg.freeway_penalty,
+    )
+    if len(keys) < 2:
+        print("Error: no drivable route found for drift simulation.", file=sys.stderr)
+        return 1
+
+    poly, _lanes = graph.shifted_route_from_nodes(
+        keys,
+        lane_mode=cfg.lane_mode,
+        right_lane_offset_m=cfg.right_lane_offset_m,
+        oneway_multilane_offset_m=cfg.oneway_multilane_offset_m,
+        smooth_corners=True,
+    )
+    res = run_drift_sim(poly, cfg, max_sim_s=95.0)
+    print("=== Closed-Loop Drift Simulation Result ===")
+    print(f"Route nodes       : {len(poly)} ({poly[0][:2]} -> {poly[-1][:2]})")
+    print(f"Arrived           : {res.arrived} (remaining {res.remaining_m:.1f} m)")
+    print(f"Sim time          : {res.sim_time_s:.1f} s ({res.steps} ticks @ {cfg.loop_hz} Hz)")
+    print(f"Drift events      : {res.drift_events} (sustained {res.sustained_drift_s:.1f} s)")
+    print(f"Max slip angle    : {res.max_slip_deg:.1f} deg")
+    print(f"Countersteer ticks: {res.countersteer_ticks}")
+    print(f"Spinouts          : {res.spinouts}")
+    print(f"RMS / Max CTE     : {res.rms_cte_m:.2f} m / {res.max_cte_m:.2f} m")
+    print(f"Avg speed         : {res.avg_speed_kmh:.1f} km/h")
+    return 0 if (res.arrived and res.spinouts == 0) else 1
+
+
 def _vehicle_kind(state: VehicleState) -> str:
     if state.is_heli:
         return "HELI"
@@ -285,6 +324,8 @@ def _render_hud(
     lead: LeadVehicleInfo,
     cmd: ControlCommand,
     flight_cmd: Optional[FlightCommand],
+    drift_enabled: bool,
+    drift_telem: Optional[DriftTelemetry],
     keys: KeyState,
     tick_ms: float,
 ) -> None:
@@ -320,8 +361,14 @@ def _render_hud(
     cte_s = f"{track.cte_m:+5.2f}m" if track else "  n/a "
     rem_s = f"{track.remaining_m:6.1f}m" if track else "   n/a "
     car_s = f"{lead.distance_m:4.0f}m@{lead.speed_kmh:3.0f}" if lead.detected else "   ---   "
+    if drift_enabled and veh_kind == "CAR":
+        d_phase = drift_telem.phase if drift_telem else "ARMED"
+        d_slip = drift_telem.slip_deg if drift_telem else 0.0
+        drift_tag = f"[DRFT:{d_phase[:5]:<5} {d_slip:+4.0f}d]"
+    else:
+        drift_tag = ""
     line = (
-        f"\r[{status:<7}][{veh_tag}][{route_mode:<6}/{lane_tag}][{rec_tag}] "
+        f"\r[{status:<7}][{veh_tag}][{route_mode:<6}/{lane_tag}]{drift_tag}[{rec_tag}] "
         f"spd={state.speed_kmh:5.1f}/{cmd.target_kmh:3.0f}km/h "
         f"cte={cte_s} rem={rem_s} car={car_s} "
         f"u=({cmd.u_steer:+.2f},{cmd.u_throttle:+.2f}) "
@@ -335,6 +382,7 @@ def run_live(
     dry_run: bool,
     target: Optional[Tuple[float, float]],
     exit_with_game: bool = False,
+    drift_start: bool = False,
 ) -> int:
     """Run live autopilot loop (10 Hz ultra-light PAUSED, 60 Hz active PWM)."""
     print(f"Loading San Andreas road network from {cfg.paths_dir}...")
@@ -344,7 +392,10 @@ def run_live(
         f"Loaded {len(graph.nodes)} nodes (lane={cfg.lane_mode}, "
         f"cruise={cfg.cruise_speed_kmh:.0f}km/h, acc={cfg.traffic_avoidance}, air=HELI/PLANE). Starting PAUSED."
     )
-    print("Controls: [F5] Toggle Autopilot | [ESC] Pause | [F6] Toggle CSV Log | [F7] Reroute | [Ctrl+C] Quit")
+    print(
+        "Controls: [F5] Toggle Autopilot | [ESC] Pause | [F9] Toggle Drift | "
+        "[F6] Toggle CSV Log | [F7] Reroute | [Ctrl+C] Quit"
+    )
 
     reader = GtaMemoryReader()
     kb: KeyboardDriver = DummyKeyboard(focused=True) if dry_run else XTestKeyboard()
@@ -363,10 +414,20 @@ def run_live(
     active_veh_kind = "CAR"
     ctrl = CenterlineController(active_cfg)
     pwm = KeyboardPulseModulator(active_cfg)
+    drift_ctrl = DriftController(active_cfg)
+    drift_pwm = KeyboardPulseModulator(
+        replace(
+            active_cfg,
+            pwm_steer_period_ms=active_cfg.drift_pwm_steer_period_ms,
+            pwm_steer_min_pulse_ms=active_cfg.drift_pwm_steer_min_pulse_ms,
+            pwm_steer_deadzone=0.07,
+        )
+    )
     flight_ctrl = FlightAutopilot(cfg, terrain_grid)
     flight_pwm = FlightPulseModulator(cfg)
 
     engaged = False
+    drift_enabled = cfg.drift_mode_default or drift_start
     logger: Optional[TelemetryLogger] = None
     tracker: Optional[RouteTracker] = None
     route_mode = "NONE"
@@ -383,6 +444,7 @@ def run_live(
     last_lead = LeadVehicleInfo(detected=False)
     last_cmd = ControlCommand(0.0, 0.0, cfg.cruise_speed_kmh, False)
     last_flight_cmd: Optional[FlightCommand] = None
+    last_drift_telem: Optional[DriftTelemetry] = None
     last_keys = KeyState()
 
     seen_game = find_gta_sa_pid() is not None
@@ -401,21 +463,32 @@ def run_live(
                     kb.release_all()
                     ctrl.reset()
                     pwm.reset()
+                    drift_ctrl.reset()
+                    drift_pwm.reset()
                     flight_ctrl.reset()
                     flight_pwm.reset()
                     last_keys = KeyState()
                     last_lead = LeadVehicleInfo(detected=False)
                     last_flight_cmd = None
+                    last_drift_telem = None
             if "Escape" in hotkeys and engaged:
                 engaged = False
                 kb.release_all()
                 ctrl.reset()
                 pwm.reset()
+                drift_ctrl.reset()
+                drift_pwm.reset()
                 flight_ctrl.reset()
                 flight_pwm.reset()
                 last_keys = KeyState()
                 last_lead = LeadVehicleInfo(detected=False)
                 last_flight_cmd = None
+                last_drift_telem = None
+            if "F9" in hotkeys:
+                drift_enabled = not drift_enabled
+                drift_ctrl.reset()
+                drift_pwm.reset()
+                last_drift_telem = None
             if "F6" in hotkeys:
                 if logger is None:
                     log_dir = Path(cfg.log_dir)
@@ -427,6 +500,7 @@ def run_live(
                     logger = None
             if "F7" in hotkeys:
                 tracker = None
+                drift_ctrl.reset()
                 flight_ctrl.reset()
 
             # Ultra-low-CPU idle wait when PAUSED (no memory reads, 10 Hz hotkey poll only)
@@ -454,6 +528,8 @@ def run_live(
                         lead=LeadVehicleInfo(detected=False),
                         cmd=ControlCommand(0.0, 0.0, 0.0, False),
                         flight_cmd=None,
+                        drift_enabled=drift_enabled,
+                        drift_telem=None,
                         keys=KeyState(),
                         tick_ms=work_ms,
                     )
@@ -472,12 +548,15 @@ def run_live(
                         kb.release_all()
                         ctrl.reset()
                         pwm.reset()
+                        drift_ctrl.reset()
+                        drift_pwm.reset()
                         flight_ctrl.reset()
                         flight_pwm.reset()
                         tracker = None
                         last_track = None
                         last_lead = LeadVehicleInfo(detected=False)
                         last_flight_cmd = None
+                        last_drift_telem = None
                         last_keys = KeyState()
                         if not last_state.is_aircraft:
                             active_cfg = _profile_cfg(cfg, last_state.is_bike)
@@ -500,12 +579,15 @@ def run_live(
                     kb.release_all()
                     ctrl.reset()
                     pwm.reset()
+                    drift_ctrl.reset()
+                    drift_pwm.reset()
                     flight_ctrl.reset()
                     flight_pwm.reset()
                     last_keys = KeyState()
                     last_lead = LeadVehicleInfo(detected=False)
                     last_cmd = ControlCommand(0.0, 0.0, 0.0, False)
                     last_flight_cmd = None
+                    last_drift_telem = None
                     status = "UNFOCUSED" if not focused else "ON FOOT"
                 elif last_state.is_aircraft:
                     active_goal: Optional[Tuple[float, float]] = target
@@ -580,13 +662,24 @@ def run_live(
                         else:
                             last_lead = LeadVehicleInfo(detected=False)
 
-                        last_cmd = ctrl.compute(
-                            last_state,
-                            last_track,
-                            dt_tick * ctrl_period_ticks,
-                            slow_for_arrival=(route_mode != "CRUISE"),
-                            lead=last_lead,
-                        )
+                        if drift_enabled and not last_state.is_bike:
+                            last_cmd, last_drift_telem = drift_ctrl.compute(
+                                last_state,
+                                last_track,
+                                tracker,
+                                dt_tick * ctrl_period_ticks,
+                                slow_for_arrival=(route_mode != "CRUISE"),
+                                lead=last_lead,
+                            )
+                        else:
+                            last_drift_telem = None
+                            last_cmd = ctrl.compute(
+                                last_state,
+                                last_track,
+                                dt_tick * ctrl_period_ticks,
+                                slow_for_arrival=(route_mode != "CRUISE"),
+                                lead=last_lead,
+                            )
                         status = "REV" if last_cmd.reversing else ("DRY-RUN" if dry_run else "AUTO")
                     else:
                         status = "NO-PATH"
@@ -612,7 +705,17 @@ def run_live(
                 )
                 kb.apply(last_keys)
             elif last_state.in_vehicle and (not last_state.is_aircraft) and tracker is not None and status in ("AUTO", "DRY-RUN", "REV"):
-                last_keys = pwm.step(
+                active_car_pwm = (
+                    drift_pwm
+                    if (
+                        drift_enabled
+                        and not last_state.is_bike
+                        and last_drift_telem is not None
+                        and last_drift_telem.phase in (PHASE_INITIATE, PHASE_SUSTAIN)
+                    )
+                    else pwm
+                )
+                last_keys = active_car_pwm.step(
                     last_cmd.u_steer,
                     last_cmd.u_throttle,
                     t_start,
@@ -658,6 +761,8 @@ def run_live(
                     lead=last_lead,
                     cmd=last_cmd,
                     flight_cmd=last_flight_cmd,
+                    drift_enabled=drift_enabled,
+                    drift_telem=last_drift_telem,
                     keys=last_keys,
                     tick_ms=work_ms,
                 )
@@ -703,6 +808,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run closed-loop bicycle simulator on a real San Andreas route",
     )
     parser.add_argument(
+        "--simulate-drift",
+        action="store_true",
+        help="Run closed-loop RWD drift physics simulator on a curvy San Andreas route",
+    )
+    parser.add_argument(
+        "--drift",
+        action="store_true",
+        help="Start live autopilot with F9 Drift Mode armed",
+    )
+    parser.add_argument(
         "--tune",
         type=str,
         default=None,
@@ -737,6 +852,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return run_probe(cfg)
     if args.simulate:
         return run_simulate(cfg, args.target)
+    if args.simulate_drift:
+        return run_simulate_drift(cfg, args.target)
     if args.tune is not None:
         return run_tune(cfg, args.config, args.tune, args.apply)
     return run_live(
@@ -744,6 +861,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         dry_run=args.dry_run,
         target=args.target,
         exit_with_game=args.exit_with_game,
+        drift_start=args.drift,
     )
 
 

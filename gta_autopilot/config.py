@@ -86,6 +86,24 @@ class AutopilotConfig:
     flight_pwm_period_ms: float = 130.0
     flight_pwm_min_pulse_ms: float = 30.0
 
+    drift_mode_default: bool = False
+    drift_cruise_speed_kmh: float = 88.0
+    drift_entry_min_kmh: float = 40.0
+    drift_entry_max_kmh: float = 88.0
+    drift_trigger_alpha_rad: float = 0.24
+    drift_trigger_curvature: float = 0.018
+    drift_init_max_s: float = 0.55
+    drift_init_slip_rad: float = 0.16
+    drift_min_slip_rad: float = 0.24
+    drift_max_slip_rad: float = 0.50
+    drift_spinout_slip_rad: float = 0.68
+    drift_k_slip: float = 2.85
+    drift_k_yaw: float = 0.45
+    drift_k_cte: float = 0.20
+    drift_cooldown_s: float = 0.70
+    drift_pwm_steer_period_ms: float = 110.0
+    drift_pwm_steer_min_pulse_ms: float = 28.0
+
     paused_poll_hz: int = 10
     require_game_focus: bool = True
     log_dir: str = "logs"
@@ -132,6 +150,15 @@ class AutopilotConfig:
             raise ValueError("Aircraft clearances must be > 0 and restricted margin >= 0")
         if self.flight_pwm_min_pulse_ms <= 0 or self.flight_pwm_min_pulse_ms >= self.flight_pwm_period_ms:
             raise ValueError("flight_pwm_min_pulse_ms must be in (0, flight_pwm_period_ms)")
+        if self.drift_entry_min_kmh <= 0 or self.drift_entry_max_kmh < self.drift_entry_min_kmh:
+            raise ValueError("drift_entry_max_kmh must be >= drift_entry_min_kmh > 0")
+        if not (0.0 < self.drift_init_slip_rad <= self.drift_min_slip_rad < self.drift_max_slip_rad < self.drift_spinout_slip_rad):
+            raise ValueError("Drift slip thresholds must be strictly increasing positive angles")
+        if (
+            self.drift_pwm_steer_min_pulse_ms <= 0
+            or self.drift_pwm_steer_min_pulse_ms >= self.drift_pwm_steer_period_ms
+        ):
+            raise ValueError("drift_pwm_steer_min_pulse_ms must be in (0, drift_pwm_steer_period_ms)")
 
     def to_dict(self) -> dict[str, Any]:
         """Return configuration as a plain dictionary."""
