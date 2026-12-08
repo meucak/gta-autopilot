@@ -10,10 +10,11 @@ import math
 from pathlib import Path
 import signal
 import sys
+import tempfile
 import time
 from typing import Optional, Tuple
 
-from gta_autopilot.config import AutopilotConfig
+from gta_autopilot.config import AutopilotConfig, resolve_paths_dir
 from gta_autopilot.controller import (
     CenterlineController,
     ControlCommand,
@@ -22,7 +23,7 @@ from gta_autopilot.controller import (
     TrackMetrics,
     detect_lead_vehicle,
 )
-from gta_autopilot.keyboard import DummyKeyboard, KeyboardDriver, XTestKeyboard
+from gta_autopilot.keyboard import DummyKeyboard, KeyboardDriver, XTestKeyboard, create_live_keyboard
 from gta_autopilot.memory import GtaMemoryReader, MapWaypoint, VehicleState, find_gta_sa_pid
 from gta_autopilot.drift import PHASE_INITIATE, PHASE_SUSTAIN, DriftController, DriftTelemetry
 from gta_autopilot.drift_sim import run_drift_sim
@@ -33,7 +34,7 @@ from gta_autopilot.sim import run_closed_loop_sim
 from gta_autopilot.telemetry import TelemetryLogger, analyze_run
 from gta_autopilot.tuner import suggest_tuning, tune_in_simulator
 
-F8_REC_FLAG = Path("/tmp/gta-autopilot-f8.rec")
+F8_REC_FLAG = Path(tempfile.gettempdir()) / "gta-autopilot-f8.rec"
 
 
 class _StatusLedOverlay:
@@ -199,9 +200,10 @@ def _build_route_tracker(
 
 def run_probe(cfg: AutopilotConfig) -> int:
     """Read-only diagnostic probe for live GTA SA memory and road graph alignment."""
-    print(f"Loading road graph from {cfg.paths_dir}...")
+    paths_dir = resolve_paths_dir(cfg.paths_dir)
+    print(f"Loading road graph from {paths_dir}...")
     t0 = time.perf_counter()
-    graph = RoadGraph.load_from_dir(cfg.paths_dir)
+    graph = RoadGraph.load_from_dir(paths_dir)
     print(f"Loaded {len(graph.nodes)} road nodes in {time.perf_counter() - t0:.2f}s.")
     print("Attaching read-only to gta_sa.exe (Ctrl+C to exit)...")
 
@@ -519,8 +521,9 @@ def run_live(
     drift_start: bool = False,
 ) -> int:
     """Run live autopilot loop (10 Hz ultra-light PAUSED, 60 Hz active PWM)."""
-    print(f"Loading San Andreas road network from {cfg.paths_dir}...")
-    graph = RoadGraph.load_from_dir(cfg.paths_dir)
+    paths_dir = resolve_paths_dir(cfg.paths_dir)
+    print(f"Loading San Andreas road network from {paths_dir}...")
+    graph = RoadGraph.load_from_dir(paths_dir)
     terrain_grid = TerrainGrid.from_road_graph(graph)
     print(
         f"Loaded {len(graph.nodes)} nodes (lane={cfg.lane_mode}, "
@@ -531,11 +534,11 @@ def run_live(
     )
 
     reader = GtaMemoryReader()
-    kb: KeyboardDriver = DummyKeyboard(focused=True) if dry_run else XTestKeyboard()
+    kb: KeyboardDriver = DummyKeyboard(focused=True) if dry_run else create_live_keyboard()
     atexit.register(kb.release_all)
 
     led_overlay: Optional[_StatusLedOverlay] = None
-    if not dry_run and hasattr(kb, "_display"):
+    if not dry_run and sys.platform != "win32" and hasattr(kb, "_display"):
         try:
             led_overlay = _StatusLedOverlay(kb._display)
         except Exception:
@@ -548,7 +551,8 @@ def run_live(
         stop_requested = True
 
     signal.signal(signal.SIGINT, _on_sig)
-    signal.signal(signal.SIGTERM, _on_sig)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_sig)
 
     active_cfg = cfg
     active_veh_kind = "CAR"

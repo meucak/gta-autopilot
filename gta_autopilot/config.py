@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
 
@@ -198,3 +199,54 @@ class AutopilotConfig:
         with open(p, "w", encoding="utf-8") as fh:
             json.dump(self.to_dict(), fh, indent=2)
             fh.write("\n")
+
+
+def _has_nodes_dat(folder: Path) -> bool:
+    if not folder.is_dir():
+        return False
+    return (folder / "NODES0.DAT").exists() or (folder / "nodes0.dat").exists()
+
+
+def resolve_paths_dir(configured: str) -> Path:
+    """Resolve GTA San Andreas data/Paths folder across Linux and Windows."""
+    cfg_path = Path(configured)
+    if _has_nodes_dat(cfg_path):
+        return cfg_path
+
+    candidates: list[Path] = [Path.cwd() / "data" / "Paths"]
+    if sys.platform == "win32":
+        try:
+            from gta_autopilot.memory import find_gta_sa_exe_dir_windows
+
+            exe_dir = find_gta_sa_exe_dir_windows()
+            if exe_dir is not None:
+                candidates.insert(0, exe_dir / "data" / "Paths")
+        except Exception:
+            pass
+
+        for drive in ("C:", "D:", "E:", "F:"):
+            for rel in (
+                "Games/GTA San Andreas",
+                "Games/GTA_San_Andreas",
+                "Program Files (x86)/Rockstar Games/GTA San Andreas",
+                "Program Files/Rockstar Games/GTA San Andreas",
+                "Program Files (x86)/Steam/steamapps/common/Grand Theft Auto San Andreas",
+                "Program Files (x86)/Steam/steamapps/common/Grand Theft Auto San Andreas/data",
+                "GTA San Andreas",
+                "Grand Theft Auto San Andreas",
+            ):
+                base = Path(f"{drive}/{rel}")
+                candidates.append(base if base.name.lower() == "paths" else base / "data" / "Paths")
+
+        home = Path.home()
+        for rel in (
+            "Desktop/GTA San Andreas/data/Paths",
+            "Desktop/Grand Theft Auto San Andreas/data/Paths",
+            "Games/GTA San Andreas/data/Paths",
+        ):
+            candidates.append(home / rel)
+
+    for cand in candidates:
+        if _has_nodes_dat(cand):
+            return cand
+    return cfg_path

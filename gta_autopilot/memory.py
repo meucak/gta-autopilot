@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import struct
+import sys
 from typing import List, Optional, Tuple
 
 # GTA San Andreas 1.0 US (Hoodlum) canonical addresses
@@ -331,17 +332,21 @@ class _Iovec(ctypes.Structure):
     _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
 
 
-_LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
-_PROCESS_VM_READV = _LIBC.process_vm_readv
-_PROCESS_VM_READV.argtypes = [
-    ctypes.c_int,
-    ctypes.POINTER(_Iovec),
-    ctypes.c_ulong,
-    ctypes.POINTER(_Iovec),
-    ctypes.c_ulong,
-    ctypes.c_ulong,
-]
-_PROCESS_VM_READV.restype = ctypes.c_ssize_t
+if sys.platform != "win32":
+    _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
+    _PROCESS_VM_READV = _LIBC.process_vm_readv
+    _PROCESS_VM_READV.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(_Iovec),
+        ctypes.c_ulong,
+        ctypes.POINTER(_Iovec),
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    _PROCESS_VM_READV.restype = ctypes.c_ssize_t
+else:
+    _LIBC = None
+    _PROCESS_VM_READV = None
 
 
 class ProcessReadError(OSError):
@@ -405,8 +410,159 @@ class LinuxProcessMemory:
                 self._mem_file = None
 
 
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("cntUsage", ctypes.c_uint32),
+        ("th32ProcessID", ctypes.c_uint32),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", ctypes.c_uint32),
+        ("cntThreads", ctypes.c_uint32),
+        ("th32ParentProcessID", ctypes.c_uint32),
+        ("pcPriClassBase", ctypes.c_int32),
+        ("dwFlags", ctypes.c_uint32),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+class WindowsProcessMemory:
+    """Low-overhead Windows process memory reader using ReadProcessMemory."""
+
+    PROCESS_VM_READ = 0x0010
+    PROCESS_QUERY_INFORMATION = 0x0400
+
+    def __init__(self, pid: int, kernel32: Optional[object] = None) -> None:
+        self.pid = int(pid)
+        if kernel32 is None:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.ReadProcessMemory.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            k32.ReadProcessMemory.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            self._k32 = k32
+        else:
+            self._k32 = kernel32
+
+        access = self.PROCESS_VM_READ | self.PROCESS_QUERY_INFORMATION
+        handle = self._k32.OpenProcess(access, 0, self.pid)
+        if not handle:
+            raise ProcessReadError(f"OpenProcess failed for pid={self.pid}")
+        self._handle = handle
+
+    def read_bytes(self, address: int, size: int) -> bytes:
+        """Read exact byte count from target virtual address via ReadProcessMemory."""
+        if address <= 0 or size <= 0:
+            raise ProcessReadError(f"Invalid read request addr=0x{address:x} size={size}")
+        if not self._handle:
+            raise ProcessReadError(f"Process handle closed for pid={self.pid}")
+
+        buf = ctypes.create_string_buffer(size)
+        bytes_read = ctypes.c_size_t(0)
+        ok = self._k32.ReadProcessMemory(
+            self._handle,
+            ctypes.c_void_p(address),
+            buf,
+            size,
+            ctypes.byref(bytes_read),
+        )
+        if not ok or bytes_read.value != size:
+            raise ProcessReadError(
+                f"ReadProcessMemory failed pid={self.pid} addr=0x{address:x}: {bytes_read.value}/{size}"
+            )
+        return buf.raw
+
+    def read_uint32(self, address: int) -> int:
+        return _U32_STRUCT.unpack(self.read_bytes(address, 4))[0]
+
+    def read_int32(self, address: int) -> int:
+        return _I32_STRUCT.unpack(self.read_bytes(address, 4))[0]
+
+    def close(self) -> None:
+        if self._handle:
+            try:
+                self._k32.CloseHandle(self._handle)
+            finally:
+                self._handle = None
+
+
+def find_gta_sa_pid_windows() -> Optional[int]:
+    """Scan running Windows processes for gta_sa.exe using Toolhelp32."""
+    if sys.platform != "win32":
+        return None
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    TH32CS_SNAPPROCESS = 0x00000002
+    k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32FirstW.restype = ctypes.c_int
+    k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32NextW.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if not k32.Process32FirstW(snap, ctypes.byref(entry)):
+            return None
+        while True:
+            if entry.szExeFile.lower() == "gta_sa.exe":
+                return int(entry.th32ProcessID)
+            if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                break
+        return None
+    finally:
+        k32.CloseHandle(snap)
+
+
+def find_gta_sa_exe_dir_windows(pid: Optional[int] = None) -> Optional[Path]:
+    """Return running gta_sa.exe install folder on Windows via QueryFullProcessImageNameW."""
+    if sys.platform != "win32":
+        return None
+    target_pid = pid if pid is not None else find_gta_sa_pid_windows()
+    if target_pid is None:
+        return None
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_wchar_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    k32.QueryFullProcessImageNameW.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+
+    handle = k32.OpenProcess(0x1000, 0, int(target_pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        size = ctypes.c_uint32(512)
+        buf = ctypes.create_unicode_buffer(512)
+        if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return None
+        return Path(buf.value).parent
+    finally:
+        k32.CloseHandle(handle)
+
+
 def find_gta_sa_pid(proc_root: Path = Path("/proc")) -> Optional[int]:
-    """Scan /proc/<pid>/cmdline for the actual gta_sa.exe process (ignoring wrappers)."""
+    """Find running gta_sa.exe PID on Windows or Linux/Wine."""
+    if sys.platform == "win32":
+        return find_gta_sa_pid_windows()
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -430,7 +586,10 @@ class GtaMemoryReader:
 
     def __init__(self, pid: Optional[int] = None) -> None:
         self._pid: Optional[int] = pid
-        self._mem: Optional[LinuxProcessMemory] = LinuxProcessMemory(pid) if pid else None
+        if pid:
+            self._mem = WindowsProcessMemory(pid) if sys.platform == "win32" else LinuxProcessMemory(pid)
+        else:
+            self._mem = None
         self._last_player_veh_ptr: int = 0
 
     @property
@@ -445,7 +604,7 @@ class GtaMemoryReader:
         if pid is None:
             return False
         self._pid = pid
-        self._mem = LinuxProcessMemory(pid)
+        self._mem = WindowsProcessMemory(pid) if sys.platform == "win32" else LinuxProcessMemory(pid)
         return True
 
     def detach(self) -> None:
