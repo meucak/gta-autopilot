@@ -227,7 +227,11 @@ class RouteTracker:
         dx = lx - state.x
         dy = ly - state.y
         alpha_rad = math.atan2(fx * dy - fy * dx, fx * dx + fy * dy)
-        curv_horizon_m = clamp(state.speed_mps * 1.9 + 10.0, 22.0, 95.0)
+        curv_horizon_m = clamp(
+            state.speed_mps * (2.4 if state.is_bike else 1.9) + 10.0,
+            22.0,
+            110.0 if state.is_bike else 95.0,
+        )
         curvature = self._upcoming_curvature(s_now, max_ahead_m=curv_horizon_m)
 
         end_pt = self.polyline[-1]
@@ -349,16 +353,19 @@ def detect_lead_vehicle(
         if npc_align < -0.5 and lat < -1.2:
             continue
 
+        corridor_half = 1.45 if state.is_bike else 2.1
+        veh_len_sub = 3.0 if state.is_bike else 4.5
         cand_dist: Optional[float] = None
-        if 2.5 < lon < 30.0 and abs(lat) < 2.1:
-            cand_dist = max(0.5, lon - 4.5)
+        if 2.0 < lon < 30.0 and abs(lat) < corridor_half:
+            cand_dist = max(0.5, lon - veh_len_sub)
 
         if tracker is not None:
             proj = tracker.project_ahead(npc.x, npc.y, npc.z, s_car)
             if proj is not None:
                 ds, dist_to_route = proj
-                if 2.5 < ds < max_range_m and dist_to_route < 2.1:
-                    rdist = max(0.5, ds - 4.5)
+                side_ok = (not state.is_bike) or (ds >= 14.0) or (lon > 1.0 and abs(lat) < 2.2)
+                if 2.5 < ds < max_range_m and dist_to_route < corridor_half and side_ok:
+                    rdist = max(0.5, ds - veh_len_sub)
                     if cand_dist is None or rdist < cand_dist:
                         cand_dist = rdist
 
@@ -510,6 +517,7 @@ class CenterlineController:
         self._police_rev_rem_s: float = 0.0
         self._police_rev_cd_s: float = 0.0
         self._police_rev_steer: float = 0.6
+        self._bike_block_s: float = 0.0
 
     def reset(self) -> None:
         self.stuck.reset()
@@ -524,6 +532,7 @@ class CenterlineController:
         self._police_rev_rem_s = 0.0
         self._police_rev_cd_s = 0.0
         self._police_rev_steer = 0.6
+        self._bike_block_s = 0.0
 
     def _update_handbrake(self, state: VehicleState, track: TrackMetrics, dt_s: float) -> bool:
         cfg = self.cfg
@@ -666,7 +675,7 @@ class CenterlineController:
                 elif (
                     cfg.twoway_overtake_enabled
                     and track.fwd_lanes == 1
-                    and track.curvature < 0.015
+                    and track.curvature < (0.025 if state.is_bike else 0.015)
                     and lead.left_clear
                     and lead.oncoming_clear
                     and lead.speed_kmh < cfg.twoway_overtake_max_lead_kmh
@@ -675,6 +684,16 @@ class CenterlineController:
                     overtake_active = True
                     fresh_dodge = True
                     self._overtake_hold_s = 1.2
+                elif (
+                    state.is_bike
+                    and lead.right_clear
+                    and track.curvature < 0.025
+                    and lead.speed_kmh < cfg.twoway_overtake_max_lead_kmh
+                ):
+                    desired_dodge = -2.4
+                    overtake_active = True
+                    fresh_dodge = True
+                    self._overtake_hold_s = 1.0
 
         if not overtake_active:
             if track.fwd_lanes == 1 and lead is not None and not lead.oncoming_clear:
@@ -724,6 +743,7 @@ class CenterlineController:
         dodging = fresh_dodge
         if lead is not None and lead.detected:
             safe_gap = cfg.follow_min_gap_m + cfg.follow_time_headway_s * state.speed_mps
+            acc_pad_m = 10.0 if state.is_bike else 18.0
             if police_evading:
                 if lead.distance_m <= 4.5 and abs(lead.lateral_m) < 1.3:
                     target_kmh = 0.0
@@ -736,7 +756,7 @@ class CenterlineController:
             elif lead.distance_m <= cfg.follow_emergency_gap_m:
                 target_kmh = 0.0
                 emergency_brake = True
-            elif lead.distance_m < safe_gap + 18.0:
+            elif lead.distance_m < safe_gap + acc_pad_m:
                 if lead.distance_m < safe_gap:
                     ratio = clamp(
                         (lead.distance_m - cfg.follow_emergency_gap_m)
@@ -748,6 +768,26 @@ class CenterlineController:
                 else:
                     acc_kmh = lead.speed_kmh + (lead.distance_m - safe_gap) * 2.5
                 target_kmh = min(target_kmh, acc_kmh)
+
+        bike_stopped_blocked = bool(
+            state.is_bike
+            and lead is not None
+            and lead.detected
+            and state.speed_kmh < 3.0
+            and (emergency_brake or lead.distance_m <= cfg.follow_emergency_gap_m + 1.5)
+        )
+        if bike_stopped_blocked:
+            self._bike_block_s += max(0.0, dt_s)
+        else:
+            self._bike_block_s = 0.0
+
+        if state.is_bike and self._bike_block_s >= 1.2 and lead is not None and lead.detected:
+            if lead.left_clear or lead.right_clear:
+                escape_dir = 1.0 if lead.left_clear else -1.0
+                self._dodge_offset = escape_dir * 2.5
+                self._overtake_hold_s = 1.2
+                emergency_brake = False
+                target_kmh = max(target_kmh, 35.0)
 
         # Snap target speed down immediately on traffic/emergency; smooth upward jumps to avoid chatter
         if emergency_brake or self._smooth_target_kmh is None:
@@ -828,9 +868,14 @@ class CenterlineController:
             u_steer = 0.0
 
         blocked_by_traffic = bool(
-            lead is not None and lead.detected and lead.distance_m < 10.0 and lead.speed_kmh < 8.0
+            lead is not None
+            and lead.detected
+            and lead.distance_m < 10.0
+            and lead.speed_kmh < 8.0
+            and not (state.is_bike and self._bike_block_s >= 2.2)
         )
-        reversing = self.stuck.update(speed_kmh, (u_throttle > 0.2) and (not blocked_by_traffic), dt_s)
+        stuck_cmd_active = (u_throttle > 0.2) or (state.is_bike and self._bike_block_s >= 2.2)
+        reversing = self.stuck.update(speed_kmh, stuck_cmd_active and (not blocked_by_traffic), dt_s)
         if reversing:
             self._hb_remaining_s = 0.0
             rev_steer = -0.6 if track.alpha_rad >= 0.0 else 0.6

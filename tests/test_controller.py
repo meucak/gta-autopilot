@@ -727,6 +727,98 @@ def test_bike_lean_forward_tuck_pulse() -> None:
     assert keys.key_down is False
 
 
+def test_bike_90deg_corner_slows_and_deadlock_escapes() -> None:
+    bike_cfg = _profile_cfg(AutopilotConfig(), is_bike=True)
+    ctrl = CenterlineController(bike_cfg)
+    st_fast = VehicleState(
+        in_vehicle=True,
+        x=10.0,
+        y=0.0,
+        z=10.0,
+        fx=1.0,
+        fy=0.0,
+        heading=0.0,
+        speed_mps=100.0 / 3.6,
+        speed_kmh=100.0,
+        forward_speed_mps=100.0 / 3.6,
+        vehicle_subclass=9,
+    )
+    track_90 = TrackMetrics(
+        cte_m=0.0,
+        alpha_rad=0.10,
+        curvature=0.08,
+        remaining_m=500.0,
+        off_route=False,
+        arrived=False,
+        lookahead_x=25.0,
+        lookahead_y=0.0,
+        progress_m=10.0,
+        lookahead_dist_m=15.0,
+    )
+    cmd_corner = ctrl.compute(st_fast, track_90, dt_s=0.033)
+    assert cmd_corner.target_kmh <= 65.0
+
+    # Bike stopped behind stopped car with left clear -> escapes instead of deadlocking at 0
+    ctrl_escape = CenterlineController(bike_cfg)
+    st_stop = VehicleState(
+        in_vehicle=True,
+        x=10.0,
+        y=0.0,
+        z=10.0,
+        fx=1.0,
+        fy=0.0,
+        heading=0.0,
+        speed_mps=0.0,
+        speed_kmh=0.0,
+        forward_speed_mps=0.0,
+        vehicle_subclass=9,
+    )
+    track_str = TrackMetrics(
+        cte_m=0.0,
+        alpha_rad=0.0,
+        curvature=0.0,
+        remaining_m=500.0,
+        off_route=False,
+        arrived=False,
+        lookahead_x=30.0,
+        lookahead_y=0.0,
+        progress_m=10.0,
+        lookahead_dist_m=15.0,
+    )
+    lead_open_left = LeadVehicleInfo(
+        detected=True,
+        distance_m=2.5,
+        speed_kmh=0.0,
+        lateral_m=0.0,
+        left_clear=True,
+        right_clear=False,
+    )
+    cmd_esc = None
+    for _ in range(15):  # 1.5s >= 1.2s
+        cmd_esc = ctrl_escape.compute(st_stop, track_str, dt_s=0.1, lead=lead_open_left)
+    assert cmd_esc is not None
+    assert cmd_esc.u_throttle > 0.5
+    assert cmd_esc.dodge_offset_m > 1.5
+
+    # Bike stopped and completely boxed in -> triggers reverse escape after >= 2.2s + stuck_timeout_s
+    ctrl_boxed = CenterlineController(bike_cfg)
+    lead_boxed = LeadVehicleInfo(
+        detected=True,
+        distance_m=2.5,
+        speed_kmh=0.0,
+        lateral_m=0.0,
+        left_clear=False,
+        right_clear=False,
+    )
+    rev_triggered = False
+    for _ in range(50):  # 5.0s > 2.2s + 2.0s stuck_timeout_s
+        c = ctrl_boxed.compute(st_stop, track_str, dt_s=0.1, lead=lead_boxed)
+        if c.reversing:
+            rev_triggered = True
+            break
+    assert rev_triggered is True
+
+
 
 
 
