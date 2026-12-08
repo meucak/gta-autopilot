@@ -640,18 +640,20 @@ class CenterlineController:
             )
             if lead.distance_m < dyn_trigger_m:
                 if track.fwd_lanes >= 2:
+                    min_margin = 1.8 if state.is_bike else 2.4
+                    hold_s = 0.45 if state.is_bike else 1.2
                     lead_cte_est = track.cte_m - lead.lateral_m
                     max_left_cte = 5.5 if track.fwd_lanes >= 3 else 4.2
                     min_right_cte = -3.5 if track.fwd_lanes >= 3 else (-2.6 if track.is_highway else -1.8)
                     cand_left: Optional[float] = None
                     if lead.left_clear and (lead_cte_est + cfg.dodge_lateral_offset_m) <= max_left_cte + 0.6:
                         cl = clamp(lead_cte_est + cfg.dodge_lateral_offset_m, 1.5, max_left_cte)
-                        if (cl - lead_cte_est) >= 2.4:
+                        if (cl - lead_cte_est) >= min_margin:
                             cand_left = cl
                     cand_right: Optional[float] = None
                     if lead.right_clear and (lead_cte_est - cfg.dodge_lateral_offset_m) >= min_right_cte - 0.6:
                         cr = clamp(lead_cte_est - cfg.dodge_lateral_offset_m, min_right_cte, max_left_cte - 1.5)
-                        if (lead_cte_est - cr) >= 2.4:
+                        if (lead_cte_est - cr) >= min_margin:
                             cand_right = cr
                     if cand_left is not None and cand_right is not None:
                         in_left_lane = (track.cte_m > 1.2) or (self._dodge_offset > 1.0)
@@ -661,17 +663,17 @@ class CenterlineController:
                             desired_dodge = cand_left
                         overtake_active = True
                         fresh_dodge = True
-                        self._overtake_hold_s = 1.2
+                        self._overtake_hold_s = hold_s
                     elif cand_left is not None:
                         desired_dodge = cand_left
                         overtake_active = True
                         fresh_dodge = True
-                        self._overtake_hold_s = 1.2
+                        self._overtake_hold_s = hold_s
                     elif cand_right is not None:
                         desired_dodge = cand_right
                         overtake_active = True
                         fresh_dodge = True
-                        self._overtake_hold_s = 1.2
+                        self._overtake_hold_s = hold_s
                 elif (
                     cfg.twoway_overtake_enabled
                     and track.fwd_lanes == 1
@@ -688,12 +690,12 @@ class CenterlineController:
                     state.is_bike
                     and lead.right_clear
                     and track.curvature < 0.025
-                    and lead.speed_kmh < cfg.twoway_overtake_max_lead_kmh
+                    and lead.speed_kmh < 35.0
                 ):
-                    desired_dodge = -2.4
+                    desired_dodge = -1.7
                     overtake_active = True
                     fresh_dodge = True
-                    self._overtake_hold_s = 1.0
+                    self._overtake_hold_s = 0.45
 
         if not overtake_active:
             if track.fwd_lanes == 1 and lead is not None and not lead.oncoming_clear:
@@ -716,7 +718,7 @@ class CenterlineController:
             diff = desired_dodge - self._dodge_offset
             self._dodge_offset += clamp(diff, -step, step)
         else:
-            decay = 4.5 * max(0.0, dt_s)
+            decay = (10.5 if state.is_bike else 4.5) * max(0.0, dt_s)
             if self._dodge_offset > 0.0:
                 self._dodge_offset = max(0.0, self._dodge_offset - decay)
             elif self._dodge_offset < 0.0:
@@ -783,9 +785,9 @@ class CenterlineController:
 
         if state.is_bike and self._bike_block_s >= 1.2 and lead is not None and lead.detected:
             if lead.left_clear or lead.right_clear:
-                escape_dir = 1.0 if lead.left_clear else -1.0
-                self._dodge_offset = escape_dir * 2.5
-                self._overtake_hold_s = 1.2
+                escape_dir = -1.0 if lead.right_clear else 1.0
+                self._dodge_offset = escape_dir * 2.0
+                self._overtake_hold_s = 0.65
                 emergency_brake = False
                 target_kmh = max(target_kmh, 35.0)
 
