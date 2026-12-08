@@ -53,7 +53,7 @@
   "bike_right_lane_offset_m": 2.2,
   "heli_cruise_speed_kmh": 130.0,
   "heli_min_altitude_m": 125.0,
-  "plane_cruise_speed_kmh": 215.0,
+  "plane_cruise_speed_kmh": 230.0,
   "plane_min_altitude_m": 175.0,
   "aircraft_terrain_clearance_m": 65.0,
   "aircraft_obstacle_clearance_m": 55.0,

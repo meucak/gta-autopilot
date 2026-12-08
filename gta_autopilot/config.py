@@ -78,7 +78,7 @@ class AutopilotConfig:
 
     heli_cruise_speed_kmh: float = 130.0
     heli_min_altitude_m: float = 125.0
-    plane_cruise_speed_kmh: float = 215.0
+    plane_cruise_speed_kmh: float = 230.0
     plane_min_altitude_m: float = 175.0
     aircraft_terrain_clearance_m: float = 65.0
     aircraft_obstacle_clearance_m: float = 55.0

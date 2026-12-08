@@ -42,7 +42,7 @@ class ObstacleZone:
 
 # Verified against GTA San Andreas info.zon (REST, EASB1) plus SAM engagement buffer.
 NO_FLY_ZONES: Tuple[NoFlyZone, ...] = (
-    NoFlyZone("AREA_69", cx=165.0, cy=1890.0, radius_m=480.0),
+    NoFlyZone("AREA_69", cx=165.0, cy=1890.0, radius_m=420.0),
     NoFlyZone("EASTER_BASIN", cx=-1410.0, cy=440.0, radius_m=380.0),
 )
 
@@ -126,7 +126,7 @@ AIRPORT_RUNWAYS: Tuple[LandingStrip, ...] = (
         allow_dir_ab=True,
         allow_dir_ba=False,
     ),
-    LandingStrip("VERDANT_MEADOWS", x0=-40.0, y0=2503.0, x1=420.0, y1=2503.0, ground_z=16.5, width_m=28.0),
+    LandingStrip("VERDANT_MEADOWS", x0=-40.0, y0=2503.0, x1=420.0, y1=2503.0, ground_z=17.2, width_m=28.0),
 )
 
 # 12-point scenic San Andreas perimeter loop strictly outside all no-fly zones and world edges.
@@ -628,6 +628,7 @@ class FlightAutopilot:
         self._takeoff_ground_z = 0.0
         self._takeoff_strip: Optional[LandingStrip] = None
         self._takeoff_dir = 1
+        self._takeoff_aligned = False
         self._heli_touch_s = 0.0
         self._gear_pulse_s = 0.0
         self._gear_cd_s = 0.0
@@ -648,6 +649,7 @@ class FlightAutopilot:
         self._takeoff_ground_z = 0.0
         self._takeoff_strip = None
         self._takeoff_dir = 1
+        self._takeoff_aligned = False
         self._heli_touch_s = 0.0
         self._gear_pulse_s = 0.0
         self._gear_cd_s = 0.0
@@ -685,7 +687,7 @@ class FlightAutopilot:
         mismatch = (want_down and status > 0.25) or ((not want_down) and status < 0.75)
         if mismatch:
             self._gear_pulse_s = 0.14
-            self._gear_cd_s = 2.5
+            self._gear_cd_s = 3.2
             return True
         return False
 
@@ -1261,7 +1263,7 @@ class FlightAutopilot:
                     u_roll = clamp(3.0 * (0.0 - state.roll_rad) - 0.65 * state.roll_rate, -1.0, 1.0)
                     u_yaw = clamp(1.1 * hdg_err - 0.03 * xte_m - 0.30 * state.yaw_rate, -0.75, 0.75)
                     return FlightCommand(
-                        u_throttle=0.0,
+                        u_throttle=-0.60 if horiz_speed > 32.0 else 0.0,
                         u_pitch=u_pitch,
                         u_roll=u_roll,
                         u_yaw=u_yaw,
@@ -1431,7 +1433,7 @@ class FlightAutopilot:
                 target_roll = clamp(-1.05 * hdg_err, -0.35, 0.35)
                 u_roll = clamp(3.0 * (target_roll - state.roll_rad) - 0.65 * state.roll_rate, -1.0, 1.0)
                 u_yaw = clamp(0.85 * hdg_err - 0.30 * state.yaw_rate, -0.75, 0.75)
-                u_throttle = clamp(0.42 + 0.06 * (v_app - horiz_speed), 0.0, 1.0)
+                u_throttle = clamp(0.45 + 0.065 * (v_app - horiz_speed), -0.45, 1.0)
                 return FlightCommand(
                     u_throttle=u_throttle,
                     u_pitch=u_pitch,
@@ -1446,9 +1448,14 @@ class FlightAutopilot:
                     strip_name=strip.name,
                 )
 
-        # Takeoff sequence when starting on ground / low speed
+        # Takeoff sequence ONLY when genuinely on ground / just lifted off (never mid-air at 80m!)
+        ground_here_pl = self._ground_z_near(state.x, state.y)
         if self._land_phase in ("PLANE_ROLL", "PLANE_ROTATE", "PLANE_CLIMB") or (
-            self._land_phase == "" and (state.num_contact_wheels > 0 or horiz_speed < 32.0)
+            self._land_phase == ""
+            and (
+                state.num_contact_wheels > 0
+                or (state.z <= ground_here_pl + 8.0 and horiz_speed < 30.0)
+            )
         ):
             if self._land_phase not in ("PLANE_ROLL", "PLANE_ROTATE", "PLANE_CLIMB"):
                 self._takeoff_strip, self._takeoff_dir = self._detect_takeoff_runway(state)
@@ -1457,6 +1464,7 @@ class FlightAutopilot:
                 else:
                     self._takeoff_heading = state.heading
                 self._takeoff_ground_z = state.z
+                self._takeoff_aligned = False
                 self._land_phase = "PLANE_ROLL"
 
             rwy_hdg = self._takeoff_heading if self._takeoff_heading is not None else state.heading
@@ -1474,32 +1482,33 @@ class FlightAutopilot:
             if self._land_phase == "PLANE_ROLL":
                 if horiz_speed >= v_rotate:
                     self._land_phase = "PLANE_ROTATE"
-                elif self._takeoff_strip is not None and abs(hdg_err) > 0.35 and horiz_speed < 18.0:
-                    u_pitch = clamp(3.0 * (0.02 - state.pitch_rad) - 0.60 * state.pitch_rate, -1.0, 1.0)
-                    u_roll = clamp(3.0 * (0.0 - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
-                    u_yaw = clamp(2.0 * hdg_err - 0.35 * state.yaw_rate, -1.0, 1.0)
-                    return FlightCommand(
-                        u_throttle=0.45 if horiz_speed < 9.0 else 0.0,
-                        u_pitch=u_pitch,
-                        u_roll=u_roll,
-                        u_yaw=u_yaw,
-                        target_kmh=32.0,
-                        target_alt_m=self._takeoff_ground_z + 40.0,
-                        remaining_m=remaining_m,
-                        mode="TAKEOFF:ALGN",
-                        zone_warning=zone_warn,
-                        strip_name=strip_name_tk,
-                    )
                 else:
-                    u_pitch = clamp(3.0 * (0.02 - state.pitch_rad) - 0.60 * state.pitch_rate, -1.0, 1.0)
+                    if self._takeoff_strip is not None and not self._takeoff_aligned:
+                        if abs(hdg_err) <= 0.25 or horiz_speed >= 12.0:
+                            self._takeoff_aligned = True
+                        else:
+                            u_roll = clamp(3.0 * (0.0 - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
+                            u_yaw = clamp(1.8 * hdg_err - 0.45 * state.yaw_rate, -1.0, 1.0)
+                            return FlightCommand(
+                                u_throttle=0.45 if horiz_speed < 8.0 else 0.0,
+                                u_pitch=0.0,
+                                u_roll=u_roll,
+                                u_yaw=u_yaw,
+                                target_kmh=32.0,
+                                target_alt_m=self._takeoff_ground_z + 40.0,
+                                remaining_m=remaining_m,
+                                mode="TAKEOFF:ALGN",
+                                zone_warning=zone_warn,
+                                strip_name=strip_name_tk,
+                            )
                     u_roll = clamp(3.0 * (0.0 - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
                     if self._takeoff_strip is not None:
-                        u_yaw = clamp(1.5 * hdg_err - 0.05 * xte_tk - 0.35 * state.yaw_rate, -0.85, 0.85)
+                        u_yaw = clamp(1.1 * hdg_err - 0.03 * xte_tk - 0.45 * state.yaw_rate, -0.75, 0.75)
                     else:
-                        u_yaw = clamp(1.3 * hdg_err - 0.35 * state.yaw_rate, -0.75, 0.75)
+                        u_yaw = clamp(1.1 * hdg_err - 0.45 * state.yaw_rate, -0.75, 0.75)
                     return FlightCommand(
                         u_throttle=1.0,
-                        u_pitch=u_pitch,
+                        u_pitch=0.0,
                         u_roll=u_roll,
                         u_yaw=u_yaw,
                         target_kmh=v_rotate * 3.6,
@@ -1578,17 +1587,25 @@ class FlightAutopilot:
         heading_err = wrap_angle(desired_heading - state.heading)
         alt_err = safe_alt - state.z
 
-        # Altitude hold via pitch (with bank compensation so turns don't lose altitude).
+        # Altitude hold via pitch (with bank compensation + mid-air low-speed stall guard).
         target_vz = clamp(0.22 * alt_err, -10.0, 12.0)
+        max_pitch_up = 0.06 if horiz_speed < 34.0 else 0.28
         target_pitch = clamp(
             0.03 + 0.024 * (target_vz - state.vz_mps) + 0.12 * abs(state.roll_rad),
             -0.24,
-            0.28,
+            max_pitch_up,
         )
         u_pitch = clamp(3.2 * (target_pitch - state.pitch_rad) - 0.65 * state.pitch_rate, -1.0, 1.0)
 
         # Bank-to-turn (+roll = right wing down -> turns right, so -heading_err).
-        max_roll = 0.52 if alt_err > 20.0 else 0.60
+        if horiz_speed < 34.0:
+            max_roll = 0.28
+        elif alt_err > 35.0:
+            max_roll = 0.35
+        elif alt_err > 15.0:
+            max_roll = 0.45
+        else:
+            max_roll = 0.55
         target_roll = clamp(-1.15 * heading_err, -max_roll, max_roll)
         u_roll = clamp(3.0 * (target_roll - state.roll_rad) - 0.65 * state.roll_rate, -1.0, 1.0)
 
@@ -1601,7 +1618,7 @@ class FlightAutopilot:
         if alt_err > 15.0 or horiz_speed < 44.0:
             u_throttle = 1.0
         else:
-            u_throttle = clamp(0.62 + 0.055 * speed_err, 0.25, 1.0)
+            u_throttle = clamp(0.75 + 0.06 * speed_err, 0.30, 1.0)
 
         return FlightCommand(
             u_throttle=u_throttle,
