@@ -88,9 +88,7 @@ class _StatusLedOverlay:
             pass
 
         self._states: Tuple[bool, bool, bool] = (False, False, False)
-        self._win.map()
-        self._win.configure(stack_mode=X.Above)
-        self._draw()
+        self._visible: bool = False
 
     def _draw(self) -> None:
         for idx, active in enumerate(self._states):
@@ -100,12 +98,34 @@ class _StatusLedOverlay:
             self._win.fill_rectangle(self._gc, dx, 0, self.DOT_SIZE, self.DOT_SIZE)
         self._display.flush()
 
-    def update(self, f5_on: bool, f9_on: bool, f8_on: bool, keep_top: bool = False) -> None:
+    def update(
+        self,
+        f5_on: bool,
+        f9_on: bool,
+        f8_on: bool,
+        visible: bool = True,
+        keep_top: bool = False,
+    ) -> None:
         nxt = (bool(f5_on), bool(f9_on), bool(f8_on))
-        changed = nxt != self._states
-        if changed:
+        if not visible:
+            if self._visible:
+                self._win.unmap()
+                self._display.flush()
+                self._visible = False
+            while self._display.pending_events() > 0:
+                self._display.next_event()
+            return
+
+        if not self._visible:
+            self._states = nxt
+            self._win.map()
+            self._win.configure(stack_mode=self._X.Above)
+            self._visible = True
+            self._draw()
+        elif nxt != self._states:
             self._states = nxt
             self._draw()
+
         # Drain pending Expose events without blocking
         while self._display.pending_events() > 0:
             ev = self._display.next_event()
@@ -593,13 +613,16 @@ def run_live(
                 drift_ctrl.reset()
                 flight_ctrl.reset()
 
-            if led_overlay is not None:
+            if led_overlay is not None and (
+                not engaged or (tick % ctrl_period_ticks == 0) or bool(hotkeys)
+            ):
                 is_paused_top = (not engaged and paused_ticks % cfg.paused_poll_hz == 0)
                 is_active_top = (engaged and tick % cfg.loop_hz == 0)
                 led_overlay.update(
                     engaged,
                     drift_enabled,
                     F8_REC_FLAG.exists(),
+                    visible=kb.is_gta_focused(),
                     keep_top=(is_paused_top or is_active_top),
                 )
 
