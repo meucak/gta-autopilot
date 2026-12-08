@@ -1485,6 +1485,13 @@ class FlightAutopilot:
                     self._takeoff_heading = state.heading
                 self._takeoff_ground_z = state.z
                 self._takeoff_aligned = False
+                if self._takeoff_strip is None:
+                    self._takeoff_aligned = True
+                else:
+                    _a0, xte0 = self._takeoff_strip.project(state.x, state.y, self._takeoff_dir)
+                    rwy_err0 = wrap_angle(self._takeoff_heading - state.heading)
+                    if abs(xte0) <= 10.0 and abs(rwy_err0) <= 0.18:
+                        self._takeoff_aligned = True
                 self._land_phase = "PLANE_ROLL"
 
             rwy_hdg = self._takeoff_heading if self._takeoff_heading is not None else state.heading
@@ -1494,27 +1501,27 @@ class FlightAutopilot:
                 _along_tk, xte_tk = self._takeoff_strip.project(state.x, state.y, self._takeoff_dir)
                 rwy_hdg = self._takeoff_strip.axis(self._takeoff_dir)[4]
                 strip_name_tk = self._takeoff_strip.name
-                des_hdg_tk = wrap_angle(rwy_hdg + clamp(-0.025 * xte_tk, -0.55, 0.55))
-                hdg_err = wrap_angle(des_hdg_tk - state.heading)
-            else:
-                hdg_err = wrap_angle(rwy_hdg - state.heading)
+            rwy_hdg_err = wrap_angle(rwy_hdg - state.heading)
 
             if self._land_phase == "PLANE_ROLL":
                 if horiz_speed >= v_rotate:
                     self._land_phase = "PLANE_ROTATE"
                 else:
                     if self._takeoff_strip is not None and not self._takeoff_aligned:
-                        if abs(hdg_err) <= 0.25 or horiz_speed >= 12.0:
+                        if abs(xte_tk) <= 8.0 and abs(rwy_hdg_err) <= 0.16:
                             self._takeoff_aligned = True
                         else:
+                            des_hdg_algn = wrap_angle(rwy_hdg + clamp(-0.045 * xte_tk, -0.75, 0.75))
+                            algn_err = wrap_angle(des_hdg_algn - state.heading)
                             u_roll = clamp(3.0 * (0.0 - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
-                            u_yaw = clamp(1.8 * hdg_err - 0.45 * state.yaw_rate, -1.0, 1.0)
+                            u_yaw = clamp(2.2 * algn_err - 0.35 * state.yaw_rate, -1.0, 1.0)
+                            taxi_thr = 0.42 if horiz_speed < 6.0 else (-0.75 if horiz_speed > 8.5 else 0.0)
                             return FlightCommand(
-                                u_throttle=0.45 if horiz_speed < 8.0 else 0.0,
+                                u_throttle=taxi_thr,
                                 u_pitch=0.0,
                                 u_roll=u_roll,
                                 u_yaw=u_yaw,
-                                target_kmh=32.0,
+                                target_kmh=24.0,
                                 target_alt_m=self._takeoff_ground_z + 40.0,
                                 remaining_m=remaining_m,
                                 mode="TAKEOFF:ALGN",
@@ -1523,9 +1530,11 @@ class FlightAutopilot:
                             )
                     u_roll = clamp(3.0 * (0.0 - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
                     if self._takeoff_strip is not None:
-                        u_yaw = clamp(1.1 * hdg_err - 0.03 * xte_tk - 0.45 * state.yaw_rate, -0.75, 0.75)
+                        des_hdg_roll = wrap_angle(rwy_hdg + clamp(-0.015 * xte_tk, -0.20, 0.20))
+                        roll_err = wrap_angle(des_hdg_roll - state.heading)
+                        u_yaw = clamp(1.3 * roll_err - 0.45 * state.yaw_rate, -0.75, 0.75)
                     else:
-                        u_yaw = clamp(1.1 * hdg_err - 0.45 * state.yaw_rate, -0.75, 0.75)
+                        u_yaw = clamp(1.1 * rwy_hdg_err - 0.45 * state.yaw_rate, -0.75, 0.75)
                     return FlightCommand(
                         u_throttle=1.0,
                         u_pitch=0.0,
@@ -1544,12 +1553,13 @@ class FlightAutopilot:
                     self._land_phase = "PLANE_CLIMB"
                 else:
                     u_pitch = clamp(3.0 * (0.19 - state.pitch_rad) - 0.60 * state.pitch_rate, -1.0, 1.0)
-                    u_roll = clamp(3.0 * (0.0 - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
+                    airborne_rot = (state.z > self._takeoff_ground_z + 6.0) and (state.num_contact_wheels == 0)
+                    target_roll = clamp(-0.85 * rwy_hdg_err, -0.25, 0.25) if airborne_rot else 0.0
+                    u_roll = clamp(3.0 * (target_roll - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
                     if self._takeoff_strip is not None:
-                        rot_hdg_err = wrap_angle(rwy_hdg - state.heading)
-                        u_yaw = clamp(1.2 * rot_hdg_err - 0.04 * xte_tk - 0.35 * state.yaw_rate, -0.75, 0.75)
+                        u_yaw = clamp(1.2 * rwy_hdg_err - 0.03 * xte_tk - 0.35 * state.yaw_rate, -0.75, 0.75)
                     else:
-                        u_yaw = clamp(1.1 * hdg_err - 0.35 * state.yaw_rate, -0.75, 0.75)
+                        u_yaw = clamp(1.1 * rwy_hdg_err - 0.35 * state.yaw_rate, -0.75, 0.75)
                     return FlightCommand(
                         u_throttle=1.0,
                         u_pitch=u_pitch,
@@ -1570,8 +1580,9 @@ class FlightAutopilot:
                     self._takeoff_strip = None
                 else:
                     u_pitch = clamp(3.0 * (0.15 - state.pitch_rad) - 0.60 * state.pitch_rate, -1.0, 1.0)
-                    u_roll = clamp(3.0 * (0.0 - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
-                    u_yaw = clamp(0.8 * wrap_angle(rwy_hdg - state.heading) - 0.30 * state.yaw_rate, -0.70, 0.70)
+                    target_roll = clamp(-0.85 * rwy_hdg_err, -0.25, 0.25)
+                    u_roll = clamp(3.0 * (target_roll - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
+                    u_yaw = clamp(0.8 * rwy_hdg_err - 0.30 * state.yaw_rate, -0.70, 0.70)
                     return FlightCommand(
                         u_throttle=1.0,
                         u_pitch=u_pitch,

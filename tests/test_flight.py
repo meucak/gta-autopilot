@@ -600,7 +600,7 @@ def test_plane_runway_takeoff_aligns_along_runway_centerline() -> None:
         gear=0.0,
         goal=None,
         ground_z=13.5,
-        max_s=8.5,
+        max_s=16.0,
     )
     modes = res["modes"]
     assert "TAKEOFF:ALGN" in modes
@@ -636,3 +636,89 @@ def test_plane_sf_airport_approach_never_deadlocks_on_chiliad() -> None:
     assert res["cmd"] is not None and res["cmd"].landed is True
     assert res["cmd"].strip_name == "SF_EASTER_BAY"
     assert sf_rwy.distance_to_point(res["x"], res["y"]) < 40.0
+
+
+def test_plane_verdant_meadows_hangar_takeoff_stays_on_runway() -> None:
+    cfg = AutopilotConfig()
+    grid = TerrainGrid.from_points(
+        [(x, y, 17.2) for x in range(-400, 600, 150) for y in range(2300, 2700, 150)],
+        cell_size_m=150.0,
+    )
+    ctrl = FlightAutopilot(cfg, grid)
+
+    # Exact teach_20261208_181333.csv Verdant Meadows hangar position: 29.6m north of runway, -121 deg!
+    dt = 1.0 / 30.0
+    x, y, z, hdg, speed = 325.0, 2532.6, 17.2, math.radians(-121.2), 5.9
+    pitch = roll = pitch_rate = roll_rate = yaw_rate = vz = 0.0
+    modes: list[str] = []
+    roll_y_errs: list[float] = []
+
+    for _ in range(30 * 30):
+        on_ground = (z <= 17.25) and (vz <= 0.1 or pitch <= 0.08)
+        if z <= 17.2:
+            z = 17.2
+            vz = max(0.0, vz)
+        horiz_v = speed * math.cos(pitch)
+        st = VehicleState(
+            in_vehicle=True,
+            x=x,
+            y=y,
+            z=z,
+            fx=math.cos(hdg) * math.cos(pitch),
+            fy=math.sin(hdg) * math.cos(pitch),
+            fz=math.sin(pitch),
+            heading=hdg,
+            speed_mps=horiz_v,
+            speed_kmh=horiz_v * 3.6,
+            forward_speed_mps=horiz_v,
+            yaw_rate=yaw_rate,
+            vehicle_subclass=4,
+            vx_mps=horiz_v * math.cos(hdg),
+            vy_mps=horiz_v * math.sin(hdg),
+            vz_mps=vz if on_ground else speed * math.sin(pitch),
+            pitch_rad=pitch,
+            roll_rad=roll,
+            pitch_rate=pitch_rate,
+            roll_rate=roll_rate,
+            model_id=476,
+            num_contact_wheels=3 if on_ground else 0,
+            landing_gear_status=0.0,
+        )
+        cmd = ctrl.compute(st, (-1380.0, 50.0), dt)
+        modes.append(cmd.mode)
+        if cmd.mode in ("TAKEOFF:ROLL", "TAKEOFF:ROT"):
+            roll_y_errs.append(abs(y - 2503.0))
+        if z > 45.0:
+            break
+
+        pitch_rate += (2.4 * cmd.u_pitch - 3.6 * pitch_rate) * dt
+        roll_rate += (2.8 * cmd.u_roll - 3.8 * roll_rate) * dt
+        pitch = max(-0.45, min(0.45, pitch + pitch_rate * dt))
+        roll = max(-0.85, min(0.85, roll + roll_rate * dt))
+        if on_ground:
+            roll *= 0.7
+            pitch = max(0.0, pitch)
+            yaw_rate = 0.65 * cmd.u_yaw
+            acc = (14.5 * cmd.u_throttle if cmd.u_throttle >= 0.0 else 18.0 * cmd.u_throttle) - 0.12 * speed
+            speed = max(0.0, speed + acc * dt)
+            hdg = math.atan2(math.sin(hdg + yaw_rate * dt), math.cos(hdg + yaw_rate * dt))
+            x += speed * math.cos(hdg) * dt
+            y += speed * math.sin(hdg) * dt
+            if speed >= 31.0 and pitch > 0.08:
+                vz = speed * math.sin(pitch)
+                z += vz * dt
+        else:
+            yaw_rate = -0.38 * math.sin(roll) + 0.16 * cmd.u_yaw
+            hdg = math.atan2(math.sin(hdg + yaw_rate * dt), math.cos(hdg + yaw_rate * dt))
+            speed = max(28.0, speed + 0.90 * (60.0 - speed) * dt)
+            x += speed * math.cos(pitch) * math.cos(hdg) * dt
+            y += speed * math.cos(pitch) * math.sin(hdg) * dt
+            vz = speed * math.sin(pitch)
+            z += vz * dt
+
+    assert "TAKEOFF:ALGN" in modes
+    assert "TAKEOFF:ROLL" in modes
+    assert "TAKEOFF:ROT" in modes
+    assert max(roll_y_errs) < 12.0
+    assert z > 45.0
+    assert abs(math.atan2(math.sin(math.pi - hdg), math.cos(math.pi - hdg))) < 0.30
