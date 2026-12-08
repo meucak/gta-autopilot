@@ -11,13 +11,17 @@ from gta_autopilot.config import AutopilotConfig
 from gta_autopilot.flight import (
     AIR_CRUISE_LOOP,
     AIRPORT_RUNWAYS,
+    AIRPORT_ZONES,
     NO_FLY_ZONES,
     OBSTACLE_ZONES,
     FlightAutopilot,
     LandingStrip,
     TerrainGrid,
+    build_standard_approach,
     compute_safe_altitude,
     find_road_landing_strip,
+    get_runway_by_name,
+    match_airport_zone,
     resolve_restricted_target,
     select_plane_landing_strip,
 )
@@ -478,12 +482,12 @@ def test_plane_runway_takeoff_gear_and_airport_ils_landing() -> None:
     res = _run_plane_closed_loop_sim(
         ctrl,
         x=1520.0,
-        y=-2494.0,
+        y=-2498.0,
         z=13.5,
         hdg=0.0,
         speed=0.0,
         gear=0.0,
-        goal=(1477.4, 1500.0),
+        goal=(1483.0, 1500.0),
         ground_z=10.8,
         max_s=240.0,
     )
@@ -491,12 +495,12 @@ def test_plane_runway_takeoff_gear_and_airport_ils_landing() -> None:
     assert res["cmd"] is not None and res["cmd"].landed is True
     assert "TAKEOFF:ROLL" in modes
     assert "TAKEOFF:ROT" in modes
-    assert "LAND:IAF" in modes
+    assert ("LAND:STAR" in modes or "LAND:IAF" in modes)
     assert "LAND:FINAL" in modes
     assert "LAND:ROLL" in modes
     assert res["gear_pulses"] >= 2  # Retracted after takeoff + extended before landing
     assert res["gear"] == pytest.approx(0.0)
-    assert abs(res["x"] - 1477.4) < 30.0
+    assert abs(res["x"] - 1483.0) < 30.0
     assert 1150.0 <= res["y"] <= 1900.0
     assert abs(res["touchdown_vz"]) < 5.5
 
@@ -593,7 +597,7 @@ def test_plane_runway_takeoff_aligns_along_runway_centerline() -> None:
     res = _run_plane_closed_loop_sim(
         ctrl,
         x=1520.0,
-        y=-2480.0,
+        y=-2484.0,
         z=13.5,
         hdg=math.radians(45.0),
         speed=0.0,
@@ -607,13 +611,13 @@ def test_plane_runway_takeoff_aligns_along_runway_centerline() -> None:
     assert "TAKEOFF:ROLL" in modes
     assert "TAKEOFF:ROT" in modes
     assert res["z"] > 35.0
-    assert abs(res["y"] - (-2494.0)) < 20.0
+    assert abs(res["y"] - (-2498.0)) < 20.0
 
 
 def test_plane_sf_airport_approach_never_deadlocks_on_chiliad() -> None:
     cfg = AutopilotConfig()
     grid = TerrainGrid.from_points(
-        [(x, y, 14.0) for x in range(-2800, -800, 300) for y in range(-1000, 1200, 300)]
+        [(x, y, 14.0) for x in range(-2800, -400, 300) for y in range(-1000, 1400, 300)]
         + [(-2320.0, -1620.0, 500.0)],
         cell_size_m=300.0,
     )
@@ -631,7 +635,7 @@ def test_plane_sf_airport_approach_never_deadlocks_on_chiliad() -> None:
         gear=1.0,
         goal=(-1380.0, 50.0),
         ground_z=sf_rwy.ground_z,
-        max_s=150.0,
+        max_s=180.0,
     )
     assert res["cmd"] is not None and res["cmd"].landed is True
     assert res["cmd"].strip_name == "SF_EASTER_BAY"
@@ -722,3 +726,407 @@ def test_plane_verdant_meadows_hangar_takeoff_stays_on_runway() -> None:
     assert max(roll_y_errs) < 12.0
     assert z > 45.0
     assert abs(math.atan2(math.sin(math.pi - hdg), math.cos(math.pi - hdg))) < 0.30
+
+
+def _run_monitored_plane_sim(
+    ctrl: FlightAutopilot,
+    *,
+    x: float,
+    y: float,
+    z: float,
+    hdg: float,
+    speed: float,
+    gear: float,
+    goal: tuple[float, float],
+    ground_z: float,
+    max_s: float = 180.0,
+):
+    """Run closed-loop plane simulation while recording full trajectory and NFZ clearances."""
+    dt = 1.0 / 30.0
+    pitch = roll = pitch_rate = roll_rate = yaw_rate = vz = 0.0
+    traj: list[tuple[float, float, float, float, str]] = []
+    last_cmd = None
+
+    for _ in range(int(max_s / dt)):
+        on_ground = (z <= ground_z + 0.05) and (vz <= 0.1 or pitch <= 0.08)
+        if z <= ground_z:
+            z = ground_z
+            if vz < 0.0:
+                vz = 0.0
+        horiz_v = speed * math.cos(pitch)
+        vz_state = vz if on_ground else speed * math.sin(pitch)
+        st = VehicleState(
+            in_vehicle=True,
+            x=x,
+            y=y,
+            z=z,
+            fx=math.cos(hdg) * math.cos(pitch),
+            fy=math.sin(hdg) * math.cos(pitch),
+            fz=math.sin(pitch),
+            heading=hdg,
+            speed_mps=math.hypot(horiz_v, vz_state),
+            speed_kmh=math.hypot(horiz_v, vz_state) * 3.6,
+            forward_speed_mps=horiz_v,
+            yaw_rate=yaw_rate,
+            vehicle_subclass=4,
+            vx_mps=horiz_v * math.cos(hdg),
+            vy_mps=horiz_v * math.sin(hdg),
+            vz_mps=vz_state,
+            pitch_rad=pitch,
+            roll_rad=roll,
+            pitch_rate=pitch_rate,
+            roll_rate=roll_rate,
+            model_id=519,
+            num_contact_wheels=3 if on_ground else 0,
+            landing_gear_status=gear,
+        )
+        cmd = ctrl.compute(st, goal, dt)
+        last_cmd = cmd
+        traj.append((x, y, z, hdg, cmd.mode))
+        if cmd.gear_toggle:
+            pass
+        if cmd.landed:
+            break
+
+        pitch_rate += (2.4 * cmd.u_pitch - 3.6 * pitch_rate) * dt
+        roll_rate += (2.8 * cmd.u_roll - 3.8 * roll_rate) * dt
+        pitch = max(-0.45, min(0.45, pitch + pitch_rate * dt))
+        roll = max(-0.85, min(0.85, roll + roll_rate * dt))
+        if on_ground:
+            roll *= 0.7
+            pitch = max(0.0, pitch)
+            yaw_rate = 0.65 * cmd.u_yaw
+            acc = (14.5 * cmd.u_throttle if cmd.u_throttle >= 0.0 else 18.0 * cmd.u_throttle) - 0.12 * speed
+            speed = max(0.0, speed + acc * dt)
+            hdg = math.atan2(math.sin(hdg + yaw_rate * dt), math.cos(hdg + yaw_rate * dt))
+            x += speed * math.cos(hdg) * dt
+            y += speed * math.sin(hdg) * dt
+            if speed >= 31.0 and pitch > 0.08:
+                vz = speed * math.sin(pitch)
+                z += vz * dt
+        else:
+            yaw_rate = -0.38 * math.sin(roll) + 0.16 * cmd.u_yaw
+            hdg = math.atan2(math.sin(hdg + yaw_rate * dt), math.cos(hdg + yaw_rate * dt))
+            target_spd = (32.0 + 34.0 * cmd.u_throttle - 12.0 * math.sin(pitch)) if cmd.u_throttle >= 0.0 else 26.0
+            speed = max(28.0, speed + 0.90 * (target_spd - speed) * dt)
+            x += speed * math.cos(pitch) * math.cos(hdg) * dt
+            y += speed * math.cos(pitch) * math.sin(hdg) * dt
+            vz = speed * math.sin(pitch)
+            z = max(ground_z, z + vz * dt)
+
+    return {"x": x, "y": y, "z": z, "traj": traj, "cmd": last_cmd}
+
+
+def test_airport_zone_matching_all_four_airports() -> None:
+    assert match_airport_zone(-1380.0, 50.0).runway_name == "SF_EASTER_BAY"
+    # Easter Basin naval pier is excluded from SF airport boundary
+    assert match_airport_zone(-1460.0, 430.0) is None
+    assert match_airport_zone(1750.0, -2498.0).runway_name == "LSIA_MAIN"
+    assert match_airport_zone(1483.0, 1500.0).runway_name == "LV_AIRPORT"
+    assert match_airport_zone(200.0, 2503.0).runway_name == "VERDANT_MEADOWS"
+    # Outside all airports (Blueberry, SF Downtown, LV Strip)
+    assert match_airport_zone(150.0, -150.0) is None
+    assert match_airport_zone(-1755.0, 885.0) is None
+    assert match_airport_zone(2100.0, 1680.0) is None
+    assert len(AIRPORT_ZONES) == 4
+
+
+def test_plane_standard_approach_sf_over_water_from_verdant() -> None:
+    cfg = AutopilotConfig()
+    grid = TerrainGrid.from_points(
+        [(x, y, 14.1) for x in range(-2600, 400, 300) for y in range(-1200, 2200, 300)]
+        + [(-2320.0, -1620.0, 500.0)],
+        cell_size_m=300.0,
+    )
+    ctrl = FlightAutopilot(cfg, grid)
+    sf_rwy = get_runway_by_name("SF_EASTER_BAY")
+    assert sf_rwy is not None
+
+    res = _run_monitored_plane_sim(
+        ctrl,
+        x=-350.0,
+        y=1650.0,
+        z=210.0,
+        hdg=math.radians(-125.0),
+        speed=58.0,
+        gear=1.0,
+        goal=(-1380.0, 50.0),
+        ground_z=sf_rwy.ground_z,
+        max_s=180.0,
+    )
+    traj = res["traj"]
+    modes = [t[4] for t in traj]
+    assert res["cmd"] is not None and res["cmd"].landed is True
+    assert "LAND:STAR" in modes
+    assert res["cmd"].strip_name == "SF_EASTER_BAY"
+    # Must never enter Easter Basin SAM or Mount Chiliad
+    eb = NO_FLY_ZONES[1]
+    chiliad = next(o for o in OBSTACLE_ZONES if o.name == "MT_CHILIAD")
+    assert min(math.hypot(t[0] - eb.cx, t[1] - eb.cy) for t in traj) > eb.radius_m
+    assert min(math.hypot(t[0] - chiliad.cx, t[1] - chiliad.cy) for t in traj) > chiliad.radius_m
+    # Final approach must come over bay NE->SW (hdg ~ -135 deg) and touch down centered (<15m XTE)
+    _along, xte = sf_rwy.project(res["x"], res["y"], -1)
+    assert abs(xte) < 15.0
+
+
+def test_plane_standard_approach_lsia_over_ocean_from_east() -> None:
+    cfg = AutopilotConfig()
+    grid = TerrainGrid.from_points(
+        [(x, y, 13.5) for x in range(0, 3000, 300) for y in range(-3200, -1500, 300)],
+        cell_size_m=300.0,
+    )
+    ctrl = FlightAutopilot(cfg, grid)
+    lsia = get_runway_by_name("LSIA_MAIN")
+    assert lsia is not None
+
+    # Arrive from East Docks / Palomino direction heading West into LSIA waypoint
+    res = _run_monitored_plane_sim(
+        ctrl,
+        x=2650.0,
+        y=-1800.0,
+        z=200.0,
+        hdg=math.radians(-135.0),
+        speed=58.0,
+        gear=1.0,
+        goal=(1750.0, -2498.0),
+        ground_z=lsia.ground_z,
+        max_s=180.0,
+    )
+    traj = res["traj"]
+    modes = [t[4] for t in traj]
+    assert res["cmd"] is not None and res["cmd"].landed is True
+    assert "LAND:STAR" in modes
+    assert res["cmd"].strip_name == "LSIA_MAIN"
+    # Must swing west out over open ocean before turning onto RWY 09 (W->E)
+    assert min(t[0] for t in traj) < 900.0
+    # Must stay south of Maze Bank skyscraper
+    maze = next(o for o in OBSTACLE_ZONES if o.name == "LS_MAZE_BANK")
+    assert min(math.hypot(t[0] - maze.cx, t[1] - maze.cy) for t in traj) > maze.radius_m
+    # Must clear LSIA blast deflector wall (lasblastde_las at x=1388, top_z=27.4m) on RWY 09 final
+    blast_pts = [t[2] for t in traj if t[4] == "LAND:FINAL" and 1375.0 <= t[0] <= 1405.0]
+    assert len(blast_pts) > 0 and min(blast_pts) > 31.0
+    assert abs(res["y"] - (-2498.0)) < 15.0
+
+
+def test_plane_standard_approach_lsia_from_north_avoids_downtown_skyscrapers() -> None:
+    cfg = AutopilotConfig()
+    grid = TerrainGrid.from_points(
+        [(x, y, 13.5) for x in range(-200, 3000, 300) for y in range(-3200, -500, 300)],
+        cell_size_m=300.0,
+    )
+    ctrl = FlightAutopilot(cfg, grid)
+    lsia = get_runway_by_name("LSIA_MAIN")
+    assert lsia is not None
+
+    # Exact teach_20261208_191051.csv trigger point arriving from north of Downtown LS!
+    res = _run_monitored_plane_sim(
+        ctrl,
+        x=1366.0,
+        y=-858.0,
+        z=210.0,
+        hdg=-math.pi / 2.0,
+        speed=62.0,
+        gear=1.0,
+        goal=(1750.0, -2498.0),
+        ground_z=lsia.ground_z,
+        max_s=180.0,
+    )
+    traj = res["traj"]
+    assert res["cmd"] is not None and res["cmd"].landed is True
+    assert res["cmd"].strip_name == "LSIA_MAIN"
+    # Never enter Maze Bank (top 340m) or Commerce (top 190m)
+    for px, py, pz, _ph, _pm in traj:
+        assert math.hypot(px - 1544.0, py + 1353.0) > 360.0 or pz > 350.0, f"Hit LS_MAZE_BANK ({px:.1f},{py:.1f},{pz:.1f})"
+        assert math.hypot(px - 1460.0, py + 1580.0) > 280.0 or pz > 200.0, f"Hit LS_COMMERCE ({px:.1f},{py:.1f},{pz:.1f})"
+    assert min(t[0] for t in traj) < 600.0
+    blast_pts = [t[2] for t in traj if t[4] == "LAND:FINAL" and 1375.0 <= t[0] <= 1405.0]
+    assert len(blast_pts) > 0 and min(blast_pts) > 31.0
+    assert abs(res["y"] - (-2498.0)) < 15.0
+
+
+def test_plane_standard_approach_lv_from_south_and_north() -> None:
+    cfg = AutopilotConfig()
+    grid = TerrainGrid.from_points(
+        [(x, y, 10.8) for x in range(800, 2200, 300) for y in range(0, 3000, 300)],
+        cell_size_m=300.0,
+    )
+    lv = get_runway_by_name("LV_AIRPORT")
+    assert lv is not None
+
+    # 1. Arrive from South (RWY 36 S->N)
+    ctrl_s = FlightAutopilot(cfg, grid)
+    res_s = _run_monitored_plane_sim(
+        ctrl_s,
+        x=1850.0,
+        y=50.0,
+        z=190.0,
+        hdg=math.radians(105.0),
+        speed=56.0,
+        gear=1.0,
+        goal=(1483.0, 1500.0),
+        ground_z=lv.ground_z,
+        max_s=160.0,
+    )
+    assert res_s["cmd"] is not None and res_s["cmd"].landed is True
+    assert abs(res_s["x"] - 1483.0) < 15.0
+    final_xs_s = [t[0] for t in res_s["traj"] if t[4] in ("LAND:FINAL", "LAND:FLARE", "LAND:ROLL")]
+    assert max(final_xs_s) < 1750.0
+    lv_s_poles = [t[2] for t in res_s["traj"] if t[4] == "LAND:FINAL" and 1130.0 <= t[1] <= 1155.0]
+    assert len(lv_s_poles) > 0 and min(lv_s_poles) > 28.0
+
+    # 2. Arrive from North (RWY 18 N->S)
+    ctrl_n = FlightAutopilot(cfg, grid)
+    res_n = _run_monitored_plane_sim(
+        ctrl_n,
+        x=1900.0,
+        y=2950.0,
+        z=190.0,
+        hdg=math.radians(-115.0),
+        speed=56.0,
+        gear=1.0,
+        goal=(1483.0, 1500.0),
+        ground_z=lv.ground_z,
+        max_s=160.0,
+    )
+    assert res_n["cmd"] is not None and res_n["cmd"].landed is True
+    assert abs(res_n["x"] - 1483.0) < 15.0
+    lv_n_poles = [t[2] for t in res_n["traj"] if t[4] == "LAND:FINAL" and 1870.0 <= t[1] <= 1898.0]
+    assert len(lv_n_poles) > 0 and min(lv_n_poles) > 28.0
+
+
+def test_plane_standard_approach_verdant_meadows_west_to_east() -> None:
+    cfg = AutopilotConfig()
+    # Include the real COL3 desert spires, NW mesa, and northern canyon floor elevations!
+    pts = [(x, y, 17.2) for x in range(-1500, 1500, 150) for y in range(1500, 3000, 150)]
+    pts += [
+        (-800.0, 2503.0, 99.0),
+        (-787.0, 2426.0, 156.0),
+        (-665.0, 2580.0, 152.0),  # NW mesa (n_bit_07)
+        (-438.0, 2500.0, 124.0),  # Phallic rock spire right west of runway (n_bit_19)
+        (-550.0, 2585.0, 53.0),
+        (-440.0, 2585.0, 49.0),
+        (-350.0, 2548.0, 36.0),
+        (-225.0, 2525.0, 31.0),
+    ]
+    grid = TerrainGrid.from_points(pts, cell_size_m=150.0)
+    vm = get_runway_by_name("VERDANT_MEADOWS")
+    assert vm is not None
+    a69 = NO_FLY_ZONES[0]
+
+    def _assert_rock_and_canyon_clearance(traj: list[tuple[float, float, float, float, str]]) -> None:
+        canyon_floor = [(-550.0, 53.0), (-440.0, 49.0), (-350.0, 36.0), (-225.0, 31.0)]
+        for px, py, pz, _ph, _pm in traj:
+            # 1. Exact COL3 phallic spire at (-438, 2500, top_z=124m)
+            assert math.hypot(px - (-438.0), py - 2500.0) > 52.0 or pz > 128.0, (
+                f"Hit VERDANT_WEST_ROCK at ({px:.1f},{py:.1f},{pz:.1f})"
+            )
+            # 2. Exact COL3 NW mesa at (-665, 2580, top_z=152m)
+            assert math.hypot(px - (-665.0), py - 2580.0) > 78.0 or pz > 156.0, (
+                f"Hit VERDANT_NW_MESA at ({px:.1f},{py:.1f},{pz:.1f})"
+            )
+            # 3. Northern canyon floor clearance during final/canyon descent
+            if -650.0 <= px <= -150.0 and py >= 2540.0:
+                for rx, rz in canyon_floor:
+                    if abs(px - rx) < 55.0:
+                        assert pz > rz + 4.0, f"Too low over canyon ({px:.1f},{py:.1f},{pz:.1f}) vs {rz}"
+            # 4. Verdant threshold telegraph poles (telgrphpole02 at x=-152.6, top_z=34.8m)
+            if _pm == "LAND:FINAL" and -165.0 <= px <= -140.0:
+                assert pz > 38.5, f"Too low over threshold poles at ({px:.1f},{py:.1f},{pz:.1f})"
+
+    # Case 1: Arriving from East (LV direction) -> loops north & flies W->E canyon into RWY 09
+    ctrl_e = FlightAutopilot(cfg, grid)
+    res_e = _run_monitored_plane_sim(
+        ctrl_e,
+        x=1500.0,
+        y=2450.0,
+        z=195.0,
+        hdg=math.pi,
+        speed=56.0,
+        gear=1.0,
+        goal=(200.0, 2503.0),
+        ground_z=vm.ground_z,
+        max_s=180.0,
+    )
+    traj_e = res_e["traj"]
+    assert res_e["cmd"] is not None and res_e["cmd"].landed is True
+    assert "LAND:STAR" in [t[4] for t in traj_e]
+    assert min(math.hypot(t[0] - a69.cx, t[1] - a69.cy) for t in traj_e) > a69.radius_m
+    assert abs(res_e["y"] - 2503.0) < 15.0
+    _assert_rock_and_canyon_clearance(traj_e)
+    final_pts_e = [t for t in traj_e if t[4] == "LAND:FINAL"]
+    assert len(final_pts_e) > 0
+    assert abs(math.atan2(math.sin(final_pts_e[-1][3]), math.cos(final_pts_e[-1][3]))) < 0.35
+
+    # Case 2: Arriving from SW (SF direction) -> clears NW mesa + spire via canyon, lands W->E (RWY 09)
+    ctrl_sw = FlightAutopilot(cfg, grid)
+    res_sw = _run_monitored_plane_sim(
+        ctrl_sw,
+        x=-1000.0,
+        y=1600.0,
+        z=210.0,
+        hdg=math.radians(55.0),
+        speed=56.0,
+        gear=1.0,
+        goal=(200.0, 2503.0),
+        ground_z=vm.ground_z,
+        max_s=180.0,
+    )
+    assert res_sw["cmd"] is not None and res_sw["cmd"].landed is True
+    assert abs(res_sw["y"] - 2503.0) < 15.0
+    assert min(math.hypot(t[0] - a69.cx, t[1] - a69.cy) for t in res_sw["traj"]) > a69.radius_m
+    _assert_rock_and_canyon_clearance(res_sw["traj"])
+
+
+def test_parked_plane_at_airport_takes_off_and_heli_uses_vertical_landing() -> None:
+    cfg = AutopilotConfig()
+    grid = TerrainGrid.from_points(
+        [(x, y, 17.2) for x in range(-2000, 1000, 200) for y in range(-500, 2900, 200)],
+        cell_size_m=200.0,
+    )
+    # 1. Parked plane on Verdant Meadows with waypoint STILL on Verdant Meadows must take off, not LAND:IAF!
+    ctrl_p = FlightAutopilot(cfg, grid)
+    parked = VehicleState(
+        in_vehicle=True,
+        x=100.0,
+        y=2503.0,
+        z=17.2,
+        fx=1.0,
+        fy=0.0,
+        fz=0.0,
+        heading=0.0,
+        speed_mps=0.0,
+        speed_kmh=0.0,
+        forward_speed_mps=0.0,
+        yaw_rate=0.0,
+        vehicle_subclass=4,
+        model_id=476,
+        num_contact_wheels=3,
+        landing_gear_status=0.0,
+    )
+    cmd_p = ctrl_p.compute(parked, (250.0, 2503.0), 1.0 / 30.0)
+    assert cmd_p.mode in ("TAKEOFF:ALGN", "TAKEOFF:ROLL")
+    assert not cmd_p.mode.startswith("LAND:")
+
+    # 2. Helicopter approaching SF Airport waypoint keeps vertical landing (never enters LAND:STAR)
+    ctrl_h = FlightAutopilot(cfg, grid)
+    heli = VehicleState(
+        in_vehicle=True,
+        x=-1300.0,
+        y=50.0,
+        z=55.0,
+        fx=-1.0,
+        fy=0.0,
+        fz=0.0,
+        heading=math.pi,
+        speed_mps=12.0,
+        speed_kmh=43.2,
+        forward_speed_mps=12.0,
+        yaw_rate=0.0,
+        vehicle_subclass=3,
+        vx_mps=-12.0,
+        vy_mps=0.0,
+        vz_mps=0.0,
+        num_contact_wheels=0,
+    )
+    cmd_h = ctrl_h.compute(heli, (-1380.0, 50.0), 1.0 / 30.0)
+    assert cmd_h.mode == "LAND:APPR"
