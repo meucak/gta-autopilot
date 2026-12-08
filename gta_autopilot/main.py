@@ -367,12 +367,21 @@ def _profile_cfg(base_cfg: AutopilotConfig, is_bike: bool) -> AutopilotConfig:
     return replace(
         base_cfg,
         cruise_speed_kmh=base_cfg.bike_cruise_speed_kmh,
-        highway_cruise_speed_kmh=max(base_cfg.highway_cruise_speed_kmh, 195.0),
+        highway_cruise_speed_kmh=max(base_cfg.highway_cruise_speed_kmh, 260.0),
         min_corner_speed_kmh=base_cfg.bike_min_corner_speed_kmh,
+        max_lat_accel_mps2=18.5,
         right_lane_offset_m=base_cfg.bike_right_lane_offset_m,
         handbrake_drift_enabled=False,
-        pwm_steer_period_ms=200.0,
-        pwm_steer_min_pulse_ms=78.0,
+        speed_hysteresis_low_kmh=1.5,
+        speed_hysteresis_high_kmh=40.0,
+        throttle_switch_cooldown_s=0.08,
+        follow_min_gap_m=5.5,
+        follow_time_headway_s=0.50,
+        dodge_lateral_offset_m=2.6,
+        pwm_steer_period_ms=170.0,
+        pwm_steer_min_pulse_ms=60.0,
+        pwm_steer_deadzone=0.14,
+        pwm_steer_full_hold=0.42,
     )
 
 
@@ -466,7 +475,7 @@ def _render_hud(
         print(line, end="", flush=True)
         return
 
-    b_box = "B" if keys.key_space else "."
+    b_box = "^" if (veh_kind == "BIKE" and keys.key_up) else ("B" if keys.key_space else ".")
     lane_tag = "R" if lane_mode == "right" else "C"
     veh_tag = "BIKE" if veh_kind == "BIKE" else "CAR "
     cte_s = f"{track.cte_m:+5.2f}m" if track else "  n/a "
@@ -842,11 +851,20 @@ def run_live(
                     )
                     else pwm
                 )
+                bike_tuck = bool(
+                    last_state.is_bike
+                    and last_cmd.u_throttle > 0.5
+                    and abs(last_cmd.u_steer) < 0.35
+                    and last_state.speed_kmh > 25.0
+                    and not last_cmd.reversing
+                    and ((t_start % 0.22) < 0.12)
+                )
                 last_keys = active_car_pwm.step(
                     last_cmd.u_steer,
                     last_cmd.u_throttle,
                     t_start,
                     handbrake=last_cmd.handbrake,
+                    lean_forward=bike_tuck,
                 )
                 kb.apply(last_keys)
             else:

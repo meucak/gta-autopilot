@@ -12,9 +12,12 @@ from gta_autopilot.controller import (
     LeadVehicleInfo,
     RouteTracker,
     StuckDetector,
+    TrackMetrics,
     detect_lead_vehicle,
 )
+from gta_autopilot.main import _profile_cfg
 from gta_autopilot.memory import NpcVehicle, VehicleState
+from gta_autopilot.pwm import KeyboardPulseModulator
 
 
 def test_cte_and_steering_sign_conventions() -> None:
@@ -680,6 +683,49 @@ def test_police_evasion_gated_by_wanted_level_and_boxed_in_reverse() -> None:
     cmd_rev = ctrl.compute(st_slow, tracker.update(st_slow, cfg), dt_s=0.05, lead=lead_box)
     assert cmd_rev.reversing is True
     assert cmd_rev.u_throttle < 0.0
+
+
+def test_bike_max_speed_and_no_corner_liftoff() -> None:
+    bike_cfg = _profile_cfg(AutopilotConfig(), is_bike=True)
+    ctrl = CenterlineController(bike_cfg)
+    st_bike = VehicleState(
+        in_vehicle=True,
+        x=10.0,
+        y=0.0,
+        z=10.0,
+        fx=1.0,
+        fy=0.0,
+        heading=0.0,
+        speed_mps=90.0 / 3.6,
+        speed_kmh=90.0,
+        forward_speed_mps=90.0 / 3.6,
+        vehicle_subclass=9,
+    )
+    track_curve = TrackMetrics(
+        cte_m=0.0,
+        alpha_rad=0.35,
+        curvature=0.015,
+        remaining_m=500.0,
+        off_route=False,
+        arrived=False,
+        lookahead_x=25.0,
+        lookahead_y=8.0,
+        progress_m=10.0,
+        lookahead_dist_m=15.0,
+    )
+    cmd = ctrl.compute(st_bike, track_curve, dt_s=0.033)
+    assert cmd.target_kmh >= 120.0
+    assert cmd.u_throttle == pytest.approx(1.0)
+
+
+def test_bike_lean_forward_tuck_pulse() -> None:
+    bike_cfg = _profile_cfg(AutopilotConfig(), is_bike=True)
+    pwm = KeyboardPulseModulator(bike_cfg)
+    keys = pwm.step(0.0, 1.0, 0.0, lean_forward=True)
+    assert keys.key_w is True
+    assert keys.key_up is True
+    assert keys.key_down is False
+
 
 
 

@@ -103,10 +103,18 @@ class KeyboardPulseModulator:
         u_throttle: float,
         now_s: float,
         handbrake: bool = False,
+        lean_forward: bool = False,
     ) -> KeyState:
         key_a, key_d = self.steer_axis.evaluate(u_steer, now_s)
         key_w, key_s = self.throttle_axis.evaluate(u_throttle, now_s)
-        return KeyState(key_a=key_a, key_d=key_d, key_w=key_w, key_s=key_s, key_space=handbrake)
+        return KeyState(
+            key_a=key_a,
+            key_d=key_d,
+            key_w=key_w,
+            key_s=key_s,
+            key_space=handbrake,
+            key_up=lean_forward,
+        )
 
 
 class FlightPulseModulator:

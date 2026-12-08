@@ -72,8 +72,8 @@ class AutopilotConfig:
     handbrake_pulse_s: float = 0.42
     handbrake_cooldown_s: float = 0.85
 
-    bike_cruise_speed_kmh: float = 175.0
-    bike_min_corner_speed_kmh: float = 50.0
+    bike_cruise_speed_kmh: float = 240.0
+    bike_min_corner_speed_kmh: float = 92.0
     bike_right_lane_offset_m: float = 2.2
 
     heli_cruise_speed_kmh: float = 130.0

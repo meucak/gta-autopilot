@@ -590,8 +590,12 @@ class CenterlineController:
 
         # Real-time heading-angle speed cap so car never demands top speed mid-turn
         abs_alpha = abs(track.alpha_rad)
-        alpha_thresh = 0.18 if effective_cruise >= 140.0 else 0.16
-        alpha_slope = 2.4 if effective_cruise >= 140.0 else 3.2
+        if state.is_bike:
+            alpha_thresh = 0.30
+            alpha_slope = 1.15
+        else:
+            alpha_thresh = 0.18 if effective_cruise >= 140.0 else 0.16
+            alpha_slope = 2.4 if effective_cruise >= 140.0 else 3.2
         if abs_alpha > alpha_thresh:
             alpha_cap_kmh = clamp(
                 effective_cruise / (1.0 + alpha_slope * (abs_alpha - alpha_thresh)),
@@ -810,7 +814,8 @@ class CenterlineController:
         liftoff_speed = max(cfg.min_corner_speed_kmh + 18.0, 62.0) if cfg.cruise_speed_kmh >= 140.0 else max(cfg.min_corner_speed_kmh + 16.0, 46.0)
         liftoff_steer = 0.72 if cfg.cruise_speed_kmh >= 140.0 else 0.45
         if (
-            (not overtake_active)
+            (not state.is_bike)
+            and (not overtake_active)
             and (not emergency_brake)
             and u_throttle > 0.0
             and speed_kmh > liftoff_speed
