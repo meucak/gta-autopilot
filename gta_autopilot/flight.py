@@ -626,6 +626,8 @@ class FlightAutopilot:
         self._approach_dir = 1
         self._takeoff_heading: Optional[float] = None
         self._takeoff_ground_z = 0.0
+        self._takeoff_strip: Optional[LandingStrip] = None
+        self._takeoff_dir = 1
         self._heli_touch_s = 0.0
         self._gear_pulse_s = 0.0
         self._gear_cd_s = 0.0
@@ -644,6 +646,8 @@ class FlightAutopilot:
         self._approach_dir = 1
         self._takeoff_heading = None
         self._takeoff_ground_z = 0.0
+        self._takeoff_strip = None
+        self._takeoff_dir = 1
         self._heli_touch_s = 0.0
         self._gear_pulse_s = 0.0
         self._gear_cd_s = 0.0
@@ -689,6 +693,30 @@ class FlightAutopilot:
         if self.terrain_grid is None:
             return 0.0
         return self.terrain_grid.max_elevation_near(x, y, radius_cells=0)
+
+    def _detect_takeoff_runway(self, state: VehicleState) -> Tuple[Optional[LandingStrip], int]:
+        """Return (runway, direction) when parked on/near an airport runway."""
+        best_rwy: Optional[LandingStrip] = None
+        best_d = 85.0
+        for rwy in AIRPORT_RUNWAYS:
+            d = rwy.distance_to_point(state.x, state.y)
+            if d <= best_d:
+                best_d = d
+                best_rwy = rwy
+        if best_rwy is None:
+            return None, 1
+
+        along_ab, _ = best_rwy.project(state.x, state.y, 1)
+        rem_ab = best_rwy.length_m - along_ab
+        rem_ba = along_ab
+        if rem_ab >= 160.0 and rem_ba < 160.0:
+            return best_rwy, 1
+        if rem_ba >= 160.0 and rem_ab < 160.0:
+            return best_rwy, -1
+
+        err_ab = abs(wrap_angle(best_rwy.axis(1)[4] - state.heading))
+        err_ba = abs(wrap_angle(best_rwy.axis(-1)[4] - state.heading))
+        return best_rwy, (1 if err_ab <= err_ba else -1)
 
     def _choose_strip_direction(self, state: VehicleState, strip: LandingStrip) -> int:
         best_dir = 1 if strip.allow_dir_ab else -1
@@ -1423,19 +1451,52 @@ class FlightAutopilot:
             self._land_phase == "" and (state.num_contact_wheels > 0 or horiz_speed < 32.0)
         ):
             if self._land_phase not in ("PLANE_ROLL", "PLANE_ROTATE", "PLANE_CLIMB"):
-                self._takeoff_heading = state.heading
+                self._takeoff_strip, self._takeoff_dir = self._detect_takeoff_runway(state)
+                if self._takeoff_strip is not None:
+                    self._takeoff_heading = self._takeoff_strip.axis(self._takeoff_dir)[4]
+                else:
+                    self._takeoff_heading = state.heading
                 self._takeoff_ground_z = state.z
                 self._land_phase = "PLANE_ROLL"
 
             rwy_hdg = self._takeoff_heading if self._takeoff_heading is not None else state.heading
-            hdg_err = wrap_angle(rwy_hdg - state.heading)
+            strip_name_tk = ""
+            xte_tk = 0.0
+            if self._takeoff_strip is not None:
+                _along_tk, xte_tk = self._takeoff_strip.project(state.x, state.y, self._takeoff_dir)
+                rwy_hdg = self._takeoff_strip.axis(self._takeoff_dir)[4]
+                strip_name_tk = self._takeoff_strip.name
+                des_hdg_tk = wrap_angle(rwy_hdg + clamp(-0.025 * xte_tk, -0.55, 0.55))
+                hdg_err = wrap_angle(des_hdg_tk - state.heading)
+            else:
+                hdg_err = wrap_angle(rwy_hdg - state.heading)
+
             if self._land_phase == "PLANE_ROLL":
                 if horiz_speed >= v_rotate:
                     self._land_phase = "PLANE_ROTATE"
+                elif self._takeoff_strip is not None and abs(hdg_err) > 0.35 and horiz_speed < 18.0:
+                    u_pitch = clamp(3.0 * (0.02 - state.pitch_rad) - 0.60 * state.pitch_rate, -1.0, 1.0)
+                    u_roll = clamp(3.0 * (0.0 - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
+                    u_yaw = clamp(2.0 * hdg_err - 0.35 * state.yaw_rate, -1.0, 1.0)
+                    return FlightCommand(
+                        u_throttle=0.45 if horiz_speed < 9.0 else 0.0,
+                        u_pitch=u_pitch,
+                        u_roll=u_roll,
+                        u_yaw=u_yaw,
+                        target_kmh=32.0,
+                        target_alt_m=self._takeoff_ground_z + 40.0,
+                        remaining_m=remaining_m,
+                        mode="TAKEOFF:ALGN",
+                        zone_warning=zone_warn,
+                        strip_name=strip_name_tk,
+                    )
                 else:
                     u_pitch = clamp(3.0 * (0.02 - state.pitch_rad) - 0.60 * state.pitch_rate, -1.0, 1.0)
                     u_roll = clamp(3.0 * (0.0 - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
-                    u_yaw = clamp(1.3 * hdg_err - 0.35 * state.yaw_rate, -0.75, 0.75)
+                    if self._takeoff_strip is not None:
+                        u_yaw = clamp(1.5 * hdg_err - 0.05 * xte_tk - 0.35 * state.yaw_rate, -0.85, 0.85)
+                    else:
+                        u_yaw = clamp(1.3 * hdg_err - 0.35 * state.yaw_rate, -0.75, 0.75)
                     return FlightCommand(
                         u_throttle=1.0,
                         u_pitch=u_pitch,
@@ -1446,6 +1507,7 @@ class FlightAutopilot:
                         remaining_m=remaining_m,
                         mode="TAKEOFF:ROLL",
                         zone_warning=zone_warn,
+                        strip_name=strip_name_tk,
                     )
 
             if self._land_phase == "PLANE_ROTATE":
@@ -1454,7 +1516,11 @@ class FlightAutopilot:
                 else:
                     u_pitch = clamp(3.0 * (0.19 - state.pitch_rad) - 0.60 * state.pitch_rate, -1.0, 1.0)
                     u_roll = clamp(3.0 * (0.0 - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
-                    u_yaw = clamp(1.1 * hdg_err - 0.35 * state.yaw_rate, -0.75, 0.75)
+                    if self._takeoff_strip is not None:
+                        rot_hdg_err = wrap_angle(rwy_hdg - state.heading)
+                        u_yaw = clamp(1.2 * rot_hdg_err - 0.04 * xte_tk - 0.35 * state.yaw_rate, -0.75, 0.75)
+                    else:
+                        u_yaw = clamp(1.1 * hdg_err - 0.35 * state.yaw_rate, -0.75, 0.75)
                     return FlightCommand(
                         u_throttle=1.0,
                         u_pitch=u_pitch,
@@ -1465,16 +1531,18 @@ class FlightAutopilot:
                         remaining_m=remaining_m,
                         mode="TAKEOFF:ROT",
                         zone_warning=zone_warn,
+                        strip_name=strip_name_tk,
                     )
 
             if self._land_phase == "PLANE_CLIMB":
                 gear_toggle = self._step_gear(state, want_down=False, dt_s=dt_s)
                 if state.z >= self._takeoff_ground_z + 40.0 and horiz_speed >= 38.0:
                     self._land_phase = ""
+                    self._takeoff_strip = None
                 else:
                     u_pitch = clamp(3.0 * (0.15 - state.pitch_rad) - 0.60 * state.pitch_rate, -1.0, 1.0)
                     u_roll = clamp(3.0 * (0.0 - state.roll_rad) - 0.60 * state.roll_rate, -1.0, 1.0)
-                    u_yaw = clamp(0.8 * hdg_err - 0.30 * state.yaw_rate, -0.70, 0.70)
+                    u_yaw = clamp(0.8 * wrap_angle(rwy_hdg - state.heading) - 0.30 * state.yaw_rate, -0.70, 0.70)
                     return FlightCommand(
                         u_throttle=1.0,
                         u_pitch=u_pitch,
@@ -1486,6 +1554,7 @@ class FlightAutopilot:
                         mode="TAKEOFF:CLMB",
                         zone_warning=zone_warn,
                         gear_toggle=gear_toggle,
+                        strip_name=strip_name_tk,
                     )
 
         # Normal cruise: keep retractable gear stowed above 35m AGL

@@ -575,3 +575,32 @@ def test_plane_missed_approach_triggers_go_around_and_lands() -> None:
     assert "GO_AROUND" in res["modes"]
     assert res["cmd"] is not None and res["cmd"].landed is True
     assert abs(res["y"] - lsia.y0) < 30.0
+
+
+def test_plane_runway_takeoff_aligns_along_runway_centerline() -> None:
+    cfg = AutopilotConfig()
+    grid = TerrainGrid.from_points(
+        [(x, y, 13.5) for x in range(1000, 2600, 300) for y in range(-2800, -1800, 300)],
+        cell_size_m=300.0,
+    )
+    ctrl = FlightAutopilot(cfg, grid)
+
+    # Parked off-center (14m north of LSIA_MAIN) and angled +45 deg diagonally across runway!
+    res = _run_plane_closed_loop_sim(
+        ctrl,
+        x=1520.0,
+        y=-2480.0,
+        z=13.5,
+        hdg=math.radians(45.0),
+        speed=0.0,
+        gear=0.0,
+        goal=None,
+        ground_z=13.5,
+        max_s=8.5,
+    )
+    modes = res["modes"]
+    assert "TAKEOFF:ALGN" in modes
+    assert "TAKEOFF:ROLL" in modes
+    assert "TAKEOFF:ROT" in modes
+    assert res["z"] > 35.0
+    assert abs(res["y"] - (-2494.0)) < 20.0
