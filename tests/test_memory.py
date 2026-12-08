@@ -98,14 +98,21 @@ def test_parse_vehicle_state_from_buffers() -> None:
     assert st_heli.pitch_rad == pytest.approx(pitch, abs=1e-4)
     assert st_heli.roll_rad == pytest.approx(0.0, abs=1e-4)
 
-    veh_plane = bytearray(veh_heli)
-    struct.pack_into("<H", veh_plane, 0x22, 593)  # Dodo
+    veh_plane = bytearray(0x880)
+    veh_plane[: len(veh_heli)] = veh_heli
+    struct.pack_into("<H", veh_plane, 0x22, 519)  # Shamal (heavy retractable gear)
     struct.pack_into("<I", veh_plane, 0x594, 4)
+    veh_plane[0x4B8] = 3
+    struct.pack_into("<f", veh_plane, 0x87C, 1.0)
     st_plane = parse_vehicle_state(bytes(veh_plane), bytes(mat_air))
     assert st_plane.is_plane is True
     assert st_plane.is_heli is False
     assert st_plane.is_aircraft is True
-    assert st_plane.model_id == 593
+    assert st_plane.model_id == 519
+    assert st_plane.num_contact_wheels == 3
+    assert st_plane.landing_gear_status == pytest.approx(1.0)
+    assert st_plane.has_retractable_gear is True
+    assert st_plane.is_heavy_plane is True
 
 
 def test_parse_radar_trace_waypoint() -> None:

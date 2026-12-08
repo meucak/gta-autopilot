@@ -21,6 +21,7 @@ def test_dummy_keyboard_tracks_transitions_and_releases_opposites_first() -> Non
         "e": False,
         "Up": False,
         "Down": False,
+        "2": False,
     }
     assert ("press", "a") in kb.events
     assert ("press", "w") in kb.events
@@ -46,6 +47,11 @@ def test_dummy_keyboard_tracks_transitions_and_releases_opposites_first() -> Non
     with pytest.raises(ValueError):
         kb.apply(KeyState(key_up=True, key_down=True))
 
+    kb.events.clear()
+    kb.apply(KeyState(key_gear=True))
+    assert kb.pressed["2"] is True
+    assert kb.events == [("release", "e"), ("release", "Down"), ("press", "2")]
+
     kb.release_all()
     assert all(not v for v in kb.pressed.values())
 
@@ -58,9 +64,9 @@ def test_xtest_keyboard_initializes_and_releases_safely() -> None:
         return
 
     try:
-        assert set(kb.drive_keycodes.keys()) == {"w", "a", "s", "d", "space", "q", "e", "Up", "Down"}
+        assert set(kb.drive_keycodes.keys()) == {"w", "a", "s", "d", "space", "q", "e", "Up", "Down", "2"}
         assert all(code > 0 for code in kb.drive_keycodes.values())
-        assert set(kb.hotkey_keycodes.keys()) == {"F5", "F7", "F9", "Escape"}
+        assert set(kb.hotkey_keycodes.keys()) == {"F5", "F6", "F7", "F9", "Escape"}
         # Calling release_all when nothing is pressed must be a clean no-op
         kb.release_all()
         assert isinstance(kb.is_gta_focused(), bool)

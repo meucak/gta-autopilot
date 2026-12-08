@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import math
 
 import pytest
@@ -9,14 +10,19 @@ import pytest
 from gta_autopilot.config import AutopilotConfig
 from gta_autopilot.flight import (
     AIR_CRUISE_LOOP,
+    AIRPORT_RUNWAYS,
     NO_FLY_ZONES,
     OBSTACLE_ZONES,
     FlightAutopilot,
+    LandingStrip,
     TerrainGrid,
     compute_safe_altitude,
+    find_road_landing_strip,
     resolve_restricted_target,
+    select_plane_landing_strip,
 )
 from gta_autopilot.memory import VehicleState
+from gta_autopilot.road_graph import RoadGraph
 
 
 def test_restricted_zone_detour_escape_and_goal_clamping() -> None:
@@ -99,7 +105,7 @@ def test_terrain_grid_and_obstacle_safe_altitude() -> None:
 
 
 def test_closed_loop_helicopter_avoids_area69_and_reaches_hover() -> None:
-    cfg = AutopilotConfig()
+    cfg = AutopilotConfig(aircraft_auto_land_at_waypoint=False)
     grid = TerrainGrid.from_points([(x, y, 20.0) for x in range(-2500, 2600, 300) for y in range(-2500, 2600, 300)])
     ctrl = FlightAutopilot(cfg, grid)
 
@@ -180,7 +186,7 @@ def test_closed_loop_helicopter_avoids_area69_and_reaches_hover() -> None:
 
 
 def test_closed_loop_plane_avoids_area69_clears_chiliad_and_orbits() -> None:
-    cfg = AutopilotConfig()
+    cfg = AutopilotConfig(aircraft_auto_land_at_waypoint=False)
     grid = TerrainGrid.from_points([(x, y, 25.0) for x in range(-2500, 2600, 300) for y in range(-2500, 2600, 300)])
     ctrl = FlightAutopilot(cfg, grid)
 
@@ -245,3 +251,327 @@ def test_closed_loop_plane_avoids_area69_clears_chiliad_and_orbits() -> None:
     assert min_a69_dist > a69.radius_m, f"Plane violated Area 69 perimeter: {min_a69_dist:.1f}m"
     assert z >= cfg.plane_min_altitude_m - 15.0
     assert reached_orbit is True
+
+
+def _run_plane_closed_loop_sim(
+    ctrl: FlightAutopilot,
+    *,
+    x: float,
+    y: float,
+    z: float,
+    hdg: float,
+    speed: float,
+    pitch: float = 0.0,
+    roll: float = 0.0,
+    gear: float = 0.0,
+    goal: tuple[float, float] | None = None,
+    ground_z: float = 13.5,
+    max_s: float = 220.0,
+    model_id: int = 519,
+):
+    """Simulate 3D fixed-wing flight, ground roll/takeoff, landing gear, and rollout braking."""
+    dt = 1.0 / 30.0
+    pitch_rate = roll_rate = yaw_rate = 0.0
+    vz = 0.0
+    modes: list[str] = []
+    gear_pulses = 0
+    prev_pulse = False
+    touchdown_vz = 0.0
+    touched = False
+    last_cmd = None
+
+    for _ in range(int(max_s / dt)):
+        on_ground = (z <= ground_z + 0.05) and (vz <= 0.1 or pitch <= 0.08)
+        if z <= ground_z:
+            z = ground_z
+            if vz < 0.0:
+                if not touched and speed > 15.0:
+                    touchdown_vz = vz
+                    touched = True
+                vz = 0.0
+        horiz_v = speed * math.cos(pitch)
+        vx = horiz_v * math.cos(hdg)
+        vy = horiz_v * math.sin(hdg)
+        vz_state = vz if on_ground else speed * math.sin(pitch)
+        st = VehicleState(
+            in_vehicle=True,
+            x=x,
+            y=y,
+            z=z,
+            fx=math.cos(hdg) * math.cos(pitch),
+            fy=math.sin(hdg) * math.cos(pitch),
+            fz=math.sin(pitch),
+            heading=hdg,
+            speed_mps=math.hypot(horiz_v, vz_state),
+            speed_kmh=math.hypot(horiz_v, vz_state) * 3.6,
+            forward_speed_mps=horiz_v,
+            yaw_rate=yaw_rate,
+            vehicle_subclass=4,
+            vx_mps=vx,
+            vy_mps=vy,
+            vz_mps=vz_state,
+            pitch_rad=pitch,
+            roll_rad=roll,
+            pitch_rate=pitch_rate,
+            roll_rate=roll_rate,
+            model_id=model_id,
+            num_contact_wheels=3 if on_ground else 0,
+            landing_gear_status=gear,
+        )
+        cmd = ctrl.compute(st, goal, dt)
+        last_cmd = cmd
+        modes.append(cmd.mode)
+        if cmd.gear_toggle and not prev_pulse:
+            gear = 0.0 if gear > 0.5 else 1.0
+            gear_pulses += 1
+        prev_pulse = cmd.gear_toggle
+        if cmd.landed:
+            break
+
+        pitch_rate += (2.4 * cmd.u_pitch - 3.6 * pitch_rate) * dt
+        roll_rate += (2.8 * cmd.u_roll - 3.8 * roll_rate) * dt
+        pitch = max(-0.45, min(0.45, pitch + pitch_rate * dt))
+        roll = max(-0.85, min(0.85, roll + roll_rate * dt))
+        if on_ground:
+            roll *= 0.7
+            pitch = max(0.0, pitch)
+            yaw_rate = 0.65 * cmd.u_yaw
+            acc = (14.5 * cmd.u_throttle if cmd.u_throttle >= 0.0 else 18.0 * cmd.u_throttle) - 0.12 * speed
+            speed = max(0.0, speed + acc * dt)
+            hdg = math.atan2(math.sin(hdg + yaw_rate * dt), math.cos(hdg + yaw_rate * dt))
+            x += speed * math.cos(hdg) * dt
+            y += speed * math.sin(hdg) * dt
+            if speed >= 31.0 and pitch > 0.08:
+                vz = speed * math.sin(pitch)
+                z += vz * dt
+        else:
+            yaw_rate = -0.38 * math.sin(roll) + 0.16 * cmd.u_yaw
+            hdg = math.atan2(math.sin(hdg + yaw_rate * dt), math.cos(hdg + yaw_rate * dt))
+            if cmd.u_throttle >= 0.0:
+                target_spd = 32.0 + 34.0 * cmd.u_throttle - 12.0 * math.sin(pitch)
+            else:
+                target_spd = 26.0
+            speed = max(28.0, speed + 0.90 * (target_spd - speed) * dt)
+            x += speed * math.cos(pitch) * math.cos(hdg) * dt
+            y += speed * math.cos(pitch) * math.sin(hdg) * dt
+            vz = speed * math.sin(pitch)
+            z += vz * dt
+            if z <= ground_z:
+                if not touched:
+                    touchdown_vz = vz
+                    touched = True
+                z = ground_z
+                vz = 0.0
+
+    return {
+        "x": x,
+        "y": y,
+        "z": z,
+        "speed": speed,
+        "gear": gear,
+        "gear_pulses": gear_pulses,
+        "touchdown_vz": touchdown_vz,
+        "modes": modes,
+        "cmd": last_cmd,
+    }
+
+
+def test_heli_takeoff_and_vertical_landing() -> None:
+    cfg = AutopilotConfig()
+    grid = TerrainGrid.from_points(
+        [(x, y, 20.0) for x in range(-1000, 1200, 150) for y in range(-1000, 1200, 150)],
+        cell_size_m=150.0,
+    )
+    ctrl = FlightAutopilot(cfg, grid)
+
+    x, y, z = 0.0, 0.0, 20.0
+    vx = vy = vz = 0.0
+    hdg = 0.0
+    pitch = roll = 0.0
+    pitch_rate = roll_rate = yaw_rate = 0.0
+    goal = (260.0, 140.0)
+    dt = 1.0 / 30.0
+    modes: list[str] = []
+    touchdown_vz = 0.0
+    last_cmd = None
+
+    for _ in range(30 * 90):
+        on_ground = z <= 20.02 and vz <= 0.05
+        st = VehicleState(
+            in_vehicle=True,
+            x=x,
+            y=y,
+            z=z,
+            fx=math.cos(hdg),
+            fy=math.sin(hdg),
+            fz=math.sin(pitch),
+            heading=hdg,
+            speed_mps=math.sqrt(vx * vx + vy * vy + vz * vz),
+            speed_kmh=math.sqrt(vx * vx + vy * vy + vz * vz) * 3.6,
+            forward_speed_mps=vx * math.cos(hdg) + vy * math.sin(hdg),
+            yaw_rate=yaw_rate,
+            vehicle_subclass=3,
+            vx_mps=vx,
+            vy_mps=vy,
+            vz_mps=vz,
+            pitch_rad=pitch,
+            roll_rad=roll,
+            pitch_rate=pitch_rate,
+            roll_rate=roll_rate,
+            num_contact_wheels=4 if on_ground else 0,
+        )
+        cmd = ctrl.compute(st, goal, dt)
+        last_cmd = cmd
+        modes.append(cmd.mode)
+        if cmd.landed:
+            break
+
+        pitch_rate += (1.9 * cmd.u_pitch - 3.2 * pitch_rate) * dt
+        roll_rate += (2.1 * cmd.u_roll - 3.4 * roll_rate) * dt
+        yaw_rate += (1.6 * cmd.u_yaw - 2.6 * yaw_rate) * dt
+        pitch = max(-0.45, min(0.45, pitch + pitch_rate * dt))
+        roll = max(-0.45, min(0.45, roll + roll_rate * dt))
+        hdg = math.atan2(math.sin(hdg + yaw_rate * dt), math.cos(hdg + yaw_rate * dt))
+
+        az = -9.81 + 21.8 * max(0.0, 0.5 + 0.5 * cmd.u_throttle) * math.cos(pitch) * math.cos(roll) - 0.6 * vz
+        hx, hy = math.cos(hdg), math.sin(hdg)
+        rx, ry = -hy, hx
+        a_fwd = -18.0 * math.sin(pitch)
+        a_right = 15.0 * math.sin(roll)
+        ax = a_fwd * hx + a_right * rx - 0.28 * vx
+        ay = a_fwd * hy + a_right * ry - 0.28 * vy
+
+        vx += ax * dt
+        vy += ay * dt
+        vz += az * dt
+        x += vx * dt
+        y += vy * dt
+        if z <= 20.0 and vz < 0.0:
+            touchdown_vz = vz
+            z = 20.0
+            vz = 0.0
+            vx *= 0.8
+            vy *= 0.8
+        else:
+            z += vz * dt
+            if z <= 20.0:
+                touchdown_vz = vz
+                z = 20.0
+                vz = 0.0
+
+    assert last_cmd is not None and last_cmd.landed is True
+    assert "TAKEOFF" in modes
+    assert any(m.startswith("LAND:") for m in modes)
+    assert math.hypot(goal[0] - x, goal[1] - y) < 12.0
+    assert abs(touchdown_vz) < 3.2
+
+
+def test_plane_runway_takeoff_gear_and_airport_ils_landing() -> None:
+    cfg = AutopilotConfig()
+    grid = TerrainGrid.from_points(
+        [(x, y, 12.0) for x in range(-2500, 2600, 300) for y in range(-2600, 2600, 300)],
+        cell_size_m=300.0,
+    )
+    ctrl = FlightAutopilot(cfg, grid)
+
+    # Start parked on LSIA_MAIN facing East (0 deg), fly north to LV_AIRPORT and land on runway
+    res = _run_plane_closed_loop_sim(
+        ctrl,
+        x=1520.0,
+        y=-2494.0,
+        z=13.5,
+        hdg=0.0,
+        speed=0.0,
+        gear=0.0,
+        goal=(1477.4, 1500.0),
+        ground_z=10.8,
+        max_s=240.0,
+    )
+    modes = res["modes"]
+    assert res["cmd"] is not None and res["cmd"].landed is True
+    assert "TAKEOFF:ROLL" in modes
+    assert "TAKEOFF:ROT" in modes
+    assert "LAND:IAF" in modes
+    assert "LAND:FINAL" in modes
+    assert "LAND:ROLL" in modes
+    assert res["gear_pulses"] >= 2  # Retracted after takeoff + extended before landing
+    assert res["gear"] == pytest.approx(0.0)
+    assert abs(res["x"] - 1477.4) < 30.0
+    assert 1150.0 <= res["y"] <= 1900.0
+    assert abs(res["touchdown_vz"]) < 5.5
+
+
+def test_plane_parallel_road_strip_finder_and_road_landing() -> None:
+    paths_dir = Path("/home/toshi/Games/GTA San Andreas/data/Paths")
+    if not paths_dir.exists():
+        pytest.skip("GTA SA NODES*.DAT unavailable")
+
+    graph = RoadGraph.load_from_dir(paths_dir)
+    cfg = AutopilotConfig()
+
+    # Waypoint on LV Strip (far from LSIA/LV/SF/Verdant within 950m?) Wait: LV Strip at (2050,1400) is ~573m from LV Airport!
+    # Pick Blueberry (150, -150) & Angel Pine (-2100, -2400) which are >1800m from every airport!
+    strip_bb = select_plane_landing_strip(graph, 150.0, -150.0, cfg)
+    assert strip_bb is not None
+    assert strip_bb.is_road is True
+    assert strip_bb.name == "ROAD_STRIP"
+    assert strip_bb.length_m >= 150.0
+
+    # Also test SF West (-2500, 400) -> well over 950m from SF Easter Bay -> finds parallel road strip!
+    strip_sf = select_plane_landing_strip(graph, -2500.0, 400.0, cfg)
+    assert strip_sf is not None
+    assert strip_sf.is_road is True
+    assert strip_sf.length_m >= 150.0
+
+    # Run closed-loop 3D airplane landing onto the synthesized Blueberry road strip!
+    grid = TerrainGrid.from_road_graph(graph)
+    ctrl = FlightAutopilot(cfg, grid, road_graph=graph)
+    cx, cy = strip_bb.center_xy
+    _tx, _ty, ux, uy, rwy_hdg = strip_bb.axis(1)
+    start_x = cx - 1500.0 * ux + 120.0 * (-uy)
+    start_y = cy - 1500.0 * uy + 120.0 * ux
+    res = _run_plane_closed_loop_sim(
+        ctrl,
+        x=start_x,
+        y=start_y,
+        z=strip_bb.ground_z + 150.0,
+        hdg=rwy_hdg + 0.15,
+        speed=52.0,
+        gear=1.0,
+        goal=(150.0, -150.0),
+        ground_z=strip_bb.ground_z,
+        max_s=130.0,
+    )
+    assert res["cmd"] is not None and res["cmd"].landed is True
+    assert res["cmd"].strip_name == "ROAD_STRIP"
+    assert strip_bb.distance_to_point(res["x"], res["y"]) < 50.0
+
+
+def test_plane_missed_approach_triggers_go_around_and_lands() -> None:
+    cfg = AutopilotConfig()
+    grid = TerrainGrid.from_points(
+        [(x, y, 13.5) for x in range(-500, 2600, 300) for y in range(-2800, -1800, 300)],
+        cell_size_m=300.0,
+    )
+    ctrl = FlightAutopilot(cfg, grid)
+    lsia = AIRPORT_RUNWAYS[0]
+
+    # Put autopilot directly on broken final (55m high and 55m off centerline near threshold!)
+    ctrl._active_strip = lsia
+    ctrl._approach_dir = 1
+    ctrl._land_phase = "PLANE_FINAL"
+    res = _run_plane_closed_loop_sim(
+        ctrl,
+        x=lsia.x0 - 80.0,
+        y=lsia.y0 + 55.0,
+        z=lsia.ground_z + 60.0,
+        hdg=0.0,
+        speed=55.0,
+        gear=0.0,
+        goal=(1700.0, -2494.0),
+        ground_z=lsia.ground_z,
+        max_s=160.0,
+    )
+    assert "GO_AROUND" in res["modes"]
+    assert res["cmd"] is not None and res["cmd"].landed is True
+    assert abs(res["y"] - lsia.y0) < 30.0

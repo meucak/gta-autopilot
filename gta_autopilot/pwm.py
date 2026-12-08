@@ -21,6 +21,7 @@ class KeyState:
     key_e: bool = False
     key_up: bool = False
     key_down: bool = False
+    key_gear: bool = False
 
 
 class PwmAxis:
@@ -161,6 +162,7 @@ class FlightPulseModulator:
         u_roll: float,
         u_yaw: float,
         now_s: float,
+        gear_toggle: bool = False,
     ) -> KeyState:
         key_w, key_s = self.throttle_axis.evaluate(u_throttle, now_s)
         # +u_pitch = nose UP -> Down arrow; -u_pitch = nose DOWN -> Up arrow
@@ -178,4 +180,5 @@ class FlightPulseModulator:
             key_e=key_e,
             key_up=key_up,
             key_down=key_down,
+            key_gear=gear_toggle,
         )

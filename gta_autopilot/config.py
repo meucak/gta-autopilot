@@ -85,6 +85,10 @@ class AutopilotConfig:
     aircraft_restricted_margin_m: float = 140.0
     flight_pwm_period_ms: float = 130.0
     flight_pwm_min_pulse_ms: float = 30.0
+    aircraft_auto_land_at_waypoint: bool = True
+    plane_runway_search_radius_m: float = 950.0
+    plane_road_strip_search_m: float = 550.0
+    plane_road_strip_min_length_m: float = 150.0
 
     drift_mode_default: bool = False
     drift_cruise_speed_kmh: float = 88.0
@@ -150,6 +154,12 @@ class AutopilotConfig:
             raise ValueError("Aircraft clearances must be > 0 and restricted margin >= 0")
         if self.flight_pwm_min_pulse_ms <= 0 or self.flight_pwm_min_pulse_ms >= self.flight_pwm_period_ms:
             raise ValueError("flight_pwm_min_pulse_ms must be in (0, flight_pwm_period_ms)")
+        if (
+            self.plane_runway_search_radius_m <= 0
+            or self.plane_road_strip_search_m <= 0
+            or self.plane_road_strip_min_length_m <= 0
+        ):
+            raise ValueError("Aircraft runway/road-strip search bounds must be > 0")
         if self.drift_entry_min_kmh <= 0 or self.drift_entry_max_kmh < self.drift_entry_min_kmh:
             raise ValueError("drift_entry_max_kmh must be >= drift_entry_min_kmh > 0")
         if not (0.0 < self.drift_init_slip_rad <= self.drift_min_slip_rad < self.drift_max_slip_rad < self.drift_spinout_slip_rad):

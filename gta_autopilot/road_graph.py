@@ -301,20 +301,25 @@ class RoadGraph:
             return [start]
 
         gn = self.nodes[goal]
+        sn = self.nodes[start]
         nodes = self.nodes
         adj = self.adj
+        edge_meta = self.edge_meta
+        sqrt = math.sqrt
+        heappop = heapq.heappop
+        heappush = heapq.heappush
+        inf = float("inf")
+        gx, gy, gz = gn.x, gn.y, gn.z
+        fw_mult = freeway_cost_multiplier - 1.0
 
-        def heuristic(k: NodeKey) -> float:
-            n = nodes[k]
-            return math.sqrt((n.x - gn.x) ** 2 + (n.y - gn.y) ** 2 + (n.z - gn.z) ** 2)
-
-        open_heap: List[Tuple[float, float, NodeKey]] = [(heuristic(start), 0.0, start)]
+        h0 = sqrt((sn.x - gx) ** 2 + (sn.y - gy) ** 2 + (sn.z - gz) ** 2)
+        open_heap: List[Tuple[float, float, NodeKey]] = [(h0, 0.0, start)]
         g_score: Dict[NodeKey, float] = {start: 0.0}
         came_from: Dict[NodeKey, NodeKey] = {}
         closed: set[NodeKey] = set()
 
         while open_heap:
-            _f, cur_g, cur = heapq.heappop(open_heap)
+            _f, cur_g, cur = heappop(open_heap)
             if cur in closed:
                 continue
             if cur == goal:
@@ -327,35 +332,56 @@ class RoadGraph:
             closed.add(cur)
 
             cur_node = nodes[cur]
+            cur_x, cur_y, cur_z = cur_node.x, cur_node.y, cur_node.z
+            cur_hwy = ((cur_node.flags >> 12) & 0xF) == 2
+
             prev = came_from.get(cur)
-            prev_dir = _unit_dir_2d(nodes[prev], cur_node) if prev is not None else None
+            has_prev = False
+            prev_dx = 0.0
+            prev_dy = 0.0
+            if prev is not None and turn_penalty > 0.0:
+                pn = nodes[prev]
+                pdx = cur_x - pn.x
+                pdy = cur_y - pn.y
+                pd2 = pdx * pdx + pdy * pdy
+                if pd2 >= 1e-12:
+                    pinv = 1.0 / sqrt(pd2)
+                    prev_dx = pdx * pinv
+                    prev_dy = pdy * pinv
+                    has_prev = True
 
             for nb in adj.get(cur, ()):
                 if nb in closed:
                     continue
                 nb_node = nodes[nb]
-                step = math.sqrt(
-                    (nb_node.x - cur_node.x) ** 2
-                    + (nb_node.y - cur_node.y) ** 2
-                    + (nb_node.z - cur_node.z) ** 2
-                )
+                dx = nb_node.x - cur_x
+                dy = nb_node.y - cur_y
+                dz = nb_node.z - cur_z
+                d2 = dx * dx + dy * dy
+                step = sqrt(d2 + dz * dz)
+
                 penalty = 0.0
-                if self.get_edge_meta(cur, nb).is_wrong_way:
+                em = edge_meta.get((cur, nb))
+                if em is not None and em.fwd_lanes == 0 and em.opp_lanes > 0:
                     penalty += wrong_way_penalty
-                if avoid_freeways and (cur_node.is_highway or nb_node.is_highway):
-                    penalty += step * (freeway_cost_multiplier - 1.0) + freeway_penalty
-                if prev_dir is not None and turn_penalty > 0.0:
-                    ndir = _unit_dir_2d(cur_node, nb_node)
-                    if ndir is not None:
-                        dot = max(-1.0, min(1.0, prev_dir[0] * ndir[0] + prev_dir[1] * ndir[1]))
-                        if dot < 0.7:
-                            penalty += turn_penalty * (1.0 - dot)
+                if avoid_freeways and (cur_hwy or ((nb_node.flags >> 12) & 0xF) == 2):
+                    penalty += step * fw_mult + freeway_penalty
+                if has_prev and d2 >= 1e-12:
+                    inv_d = 1.0 / sqrt(d2)
+                    dot = (prev_dx * dx + prev_dy * dy) * inv_d
+                    if dot < -1.0:
+                        dot = -1.0
+                    elif dot > 1.0:
+                        dot = 1.0
+                    if dot < 0.7:
+                        penalty += turn_penalty * (1.0 - dot)
 
                 tentative_g = cur_g + step + penalty
-                if tentative_g < g_score.get(nb, float("inf")):
+                if tentative_g < g_score.get(nb, inf):
                     g_score[nb] = tentative_g
                     came_from[nb] = cur
-                    heapq.heappush(open_heap, (tentative_g + heuristic(nb), tentative_g, nb))
+                    h_nb = sqrt((nb_node.x - gx) ** 2 + (nb_node.y - gy) ** 2 + (nb_node.z - gz) ** 2)
+                    heappush(open_heap, (tentative_g + h_nb, tentative_g, nb))
 
         return []
 

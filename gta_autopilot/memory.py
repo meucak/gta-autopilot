@@ -36,10 +36,15 @@ VEH_OFFSET_TURN_SPEED = 0x50
 VEH_OFFSET_STEER_ANGLE = 0x494
 VEH_OFFSET_GAS_PEDAL = 0x49C
 VEH_OFFSET_BRAKE_PEDAL = 0x4A0
+VEH_OFFSET_NUM_CONTACT_WHEELS = 0x4B8
 VEH_OFFSET_HEALTH = 0x4C0
 VEH_OFFSET_SUBCLASS = 0x594
-VEH_READ_SIZE = 0x598
+PLANE_OFFSET_LANDING_GEAR = 0x87C
+VEH_READ_SIZE = 0x880
 VEH_MIN_READ_SIZE = 0x4A8
+
+RETRACTABLE_GEAR_PLANE_MODELS = frozenset({476, 519, 520, 553, 577, 592})
+HEAVY_PLANE_MODELS = frozenset({519, 553, 577, 592})
 
 MATRIX_SIZE = 0x40
 _VEC3_STRUCT = struct.Struct("<3f")
@@ -82,6 +87,18 @@ class VehicleState:
     pitch_rate: float = 0.0
     roll_rate: float = 0.0
     model_id: int = 0
+    num_contact_wheels: int = 0
+    landing_gear_status: float = 0.0
+
+    @property
+    def has_retractable_gear(self) -> bool:
+        """True for airplanes with retractable landing gear."""
+        return self.is_plane and (self.model_id in RETRACTABLE_GEAR_PLANE_MODELS or self.model_id == 0)
+
+    @property
+    def is_heavy_plane(self) -> bool:
+        """True for large/jet airplanes requiring higher takeoff and approach speeds."""
+        return self.is_plane and (self.model_id in HEAVY_PLANE_MODELS)
 
     @property
     def is_bike(self) -> bool:
@@ -207,6 +224,16 @@ def parse_vehicle_state(veh_buf: bytes, mat_buf: bytes) -> VehicleState:
         if len(veh_buf) >= VEH_OFFSET_MODEL_ID + 2
         else 0
     )
+    num_contact_wheels = (
+        int(veh_buf[VEH_OFFSET_NUM_CONTACT_WHEELS])
+        if len(veh_buf) >= VEH_OFFSET_NUM_CONTACT_WHEELS + 1
+        else 0
+    )
+    landing_gear_status = 0.0
+    if vehicle_subclass in (4, 8) and len(veh_buf) >= PLANE_OFFSET_LANDING_GEAR + 4:
+        (raw_gear,) = _F32_STRUCT.unpack_from(veh_buf, PLANE_OFFSET_LANDING_GEAR)
+        if math.isfinite(raw_gear):
+            landing_gear_status = max(0.0, min(1.0, raw_gear))
 
     vals = (
         rx, ry, rz, fx, fy, fz, ux, uy, uz, x, y, z,
@@ -257,6 +284,8 @@ def parse_vehicle_state(veh_buf: bytes, mat_buf: bytes) -> VehicleState:
         pitch_rate=pitch_rate,
         roll_rate=roll_rate,
         model_id=model_id,
+        num_contact_wheels=num_contact_wheels,
+        landing_gear_status=landing_gear_status,
     )
 
 

@@ -9,8 +9,8 @@ from Xlib.ext import xtest
 
 from gta_autopilot.pwm import KeyState
 
-DRIVE_KEYS = ("w", "a", "s", "d", "space", "q", "e", "Up", "Down")
-HOTKEYS = ("F5", "F7", "F9", "Escape")
+DRIVE_KEYS = ("w", "a", "s", "d", "space", "q", "e", "Up", "Down", "2")
+HOTKEYS = ("F5", "F6", "F7", "F9", "Escape")
 
 
 class KeyboardDriver(Protocol):
@@ -67,6 +67,8 @@ class DummyKeyboard:
             self._set_key("Up", False)
         if not keys.key_down:
             self._set_key("Down", False)
+        if not keys.key_gear:
+            self._set_key("2", False)
 
         if keys.key_a:
             self._set_key("a", True)
@@ -86,6 +88,8 @@ class DummyKeyboard:
             self._set_key("Up", True)
         if keys.key_down:
             self._set_key("Down", True)
+        if keys.key_gear:
+            self._set_key("2", True)
 
     def release_all(self) -> None:
         for k in DRIVE_KEYS:
@@ -174,6 +178,8 @@ class XTestKeyboard:
             changed |= self._emit("Up", False)
         if not keys.key_down:
             changed |= self._emit("Down", False)
+        if not keys.key_gear:
+            changed |= self._emit("2", False)
 
         if keys.key_a:
             changed |= self._emit("a", True)
@@ -193,6 +199,8 @@ class XTestKeyboard:
             changed |= self._emit("Up", True)
         if keys.key_down:
             changed |= self._emit("Down", True)
+        if keys.key_gear:
+            changed |= self._emit("2", True)
 
         if changed:
             self._display.flush()

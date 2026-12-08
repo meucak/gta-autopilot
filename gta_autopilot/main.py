@@ -471,17 +471,19 @@ def _render_hud(
         e_box = "E" if keys.key_e else "."
         u_box = "^" if keys.key_up else "."
         dn_box = "v" if keys.key_down else "."
+        g_box = "G" if keys.key_gear else "."
         f_mode = flight_cmd.mode if flight_cmd else "IDLE"
         tgt_kmh = flight_cmd.target_kmh if flight_cmd else 0.0
         tgt_alt = flight_cmd.target_alt_m if flight_cmd else 0.0
         rem_s = f"{flight_cmd.remaining_m:6.0f}m" if flight_cmd else "   n/a "
+        strip_s = f" [{flight_cmd.strip_name}]" if (flight_cmd and flight_cmd.strip_name) else ""
         warn_s = f" !!{flight_cmd.zone_warning}" if (flight_cmd and flight_cmd.zone_warning) else ""
         line = (
             f"\r[{status:<7}][{veh_kind:<5}][{f_mode:<11}][{rec_tag}] "
             f"spd={state.speed_kmh:5.1f}/{tgt_kmh:3.0f} alt={state.z:5.1f}/{tgt_alt:3.0f}m "
             f"p={math.degrees(state.pitch_rad):+4.0f} r={math.degrees(state.roll_rad):+4.0f} "
-            f"rem={rem_s} [{w_box}{s_box}{a_box}{d_box}{q_box}{e_box}{u_box}{dn_box}] "
-            f"{tick_ms:.2f}ms{warn_s}   "
+            f"rem={rem_s} [{w_box}{s_box}{a_box}{d_box}{q_box}{e_box}{u_box}{dn_box}{g_box}] "
+            f"{tick_ms:.2f}ms{strip_s}{warn_s}   "
         )
         print(line, end="", flush=True)
         return
@@ -525,7 +527,7 @@ def run_live(
         f"cruise={cfg.cruise_speed_kmh:.0f}km/h, acc={cfg.traffic_avoidance}, air=HELI/PLANE). Starting PAUSED."
     )
     print(
-        "Controls: [F5] Autopilot | [ESC] Pause | [F7] Reroute | [F8] Record | [F9] Drift | [Ctrl+C] Quit"
+        "Controls: [F5] Autopilot | [F6] Auto-Land (Air) | [ESC] Pause | [F7] Reroute | [F8] Record | [F9] Drift | [Ctrl+C] Quit"
     )
 
     reader = GtaMemoryReader()
@@ -562,7 +564,7 @@ def run_live(
             pwm_steer_full_hold=0.55,
         )
     )
-    flight_ctrl = FlightAutopilot(cfg, terrain_grid)
+    flight_ctrl = FlightAutopilot(cfg, terrain_grid, road_graph=graph)
     flight_pwm = FlightPulseModulator(cfg)
 
     engaged = False
@@ -632,6 +634,12 @@ def run_live(
                 tracker = None
                 drift_ctrl.reset()
                 flight_ctrl.reset()
+            if "F6" in hotkeys and engaged and last_state.in_vehicle and last_state.is_aircraft:
+                f6_goal = target
+                if f6_goal is None:
+                    wp_now = reader.read_map_waypoint()
+                    f6_goal = (wp_now.x, wp_now.y) if wp_now.active else last_wp
+                flight_ctrl.toggle_landing(last_state, f6_goal)
 
             if led_overlay is not None and (
                 not engaged or (tick % ctrl_period_ticks == 0) or bool(hotkeys)
@@ -744,7 +752,15 @@ def run_live(
                         active_goal,
                         dt_tick * ctrl_period_ticks,
                     )
-                    status = "DRY-RUN" if dry_run else "AUTO"
+                    if last_flight_cmd.landed:
+                        engaged = False
+                        kb.release_all()
+                        flight_ctrl.reset()
+                        flight_pwm.reset()
+                        last_keys = KeyState()
+                        status = "LANDED"
+                    else:
+                        status = "DRY-RUN" if dry_run else "AUTO"
                 else:
                     last_flight_cmd = None
                     active_goal = target
@@ -849,6 +865,7 @@ def run_live(
                     last_flight_cmd.u_roll,
                     last_flight_cmd.u_yaw,
                     t_start,
+                    gear_toggle=last_flight_cmd.gear_toggle,
                 )
                 kb.apply(last_keys)
             elif last_state.in_vehicle and (not last_state.is_aircraft) and tracker is not None and status in ("AUTO", "DRY-RUN", "REV"):
